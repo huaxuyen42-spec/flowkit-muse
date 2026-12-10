@@ -1,0 +1,54 @@
+.batch-filters { display:flex; flex-wrap:wrap; gap:16px; align-items:end; }
+.batch-filters label { flex:1; min-width:150px; }
+.batch-cards { display:grid; gap:16px; margin:16px 0; }
+.batch-card h2 { margin:6px 0; overflow-wrap:anywhere; }
+.batch-kind,.batch-dates,.batch-help { color:var(--muted); font-size:13px; }
+.batch-state { padding:6px 12px; border-radius:20px; border:1px solid var(--border); font-size:13px; white-space:nowrap; }
+.state-COMPLETED { color:#4ade80; } .state-ATTENTION { color:#fb923c; } .state-RUNNING { color:#60a5fa; }
+.batch-progress { display:flex; flex-wrap:wrap; gap:16px; margin:16px 0; }
+.batch-progress span { background:var(--bg); padding:10px 14px; border-radius:8px; }
+.batch-view-toggle { display:flex; gap:8px; flex-wrap:wrap; }
+.batch-center.batch-view-cards { max-width:1600px; }
+.batch-view-cards .batch-cards { grid-template-columns:repeat(auto-fill,minmax(min(100%,280px),1fr)); align-items:stretch; }
+.batch-view-cards .batch-card { display:flex; flex-direction:column; margin:0; padding:18px; min-width:0; }
+.batch-view-cards .batch-card .production-heading { align-items:flex-start; }
+.batch-card .production-heading > div { min-width:0; }
+.batch-view-cards .batch-state { white-space:normal; overflow-wrap:anywhere; }
+.batch-view-cards .batch-progress { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+.batch-view-cards .batch-progress span { padding:8px; overflow-wrap:anywhere; }
+.batch-view-cards .batch-card > .production-actions { margin-top:auto; padding-top:12px; flex-direction:column; align-items:stretch; }
+.batch-view-cards .batch-card > .production-actions a { white-space:normal; height:auto; min-height:36px; text-align:center; overflow-wrap:anywhere; }
+.batch-center .batch-filters label { min-width:min(150px,100%); }
+.batch-center .batch-filters { min-width:0; }
+.batch-center > .production-heading .production-actions { max-width:100%; }
+.batch-center .production-actions a { max-width:100%; white-space:normal; height:auto; min-height:36px; text-align:center; overflow-wrap:anywhere; }
+@media(max-width:700px) {
+  .batch-center .batch-state { white-space:normal; overflow-wrap:anywhere; }
+  .batch-center .batch-card { min-width:0; }
+  .batch-center .batch-progress span { min-width:0; overflow-wrap:anywhere; }
+}
+
+/* Task 14A — batch selection, action bar and read-only delete preview. */
+.batch-head-left { display:flex; align-items:flex-start; gap:10px; min-width:0; }
+.batch-select { display:inline-flex; align-items:center; flex:none; }
+.batch-select input { width:18px; height:18px; margin-top:3px; cursor:pointer; }
+.batch-action-bar { display:flex; align-items:center; flex-wrap:wrap; gap:12px; margin:12px 0; padding:12px 16px; border:1px solid var(--border); border-radius:8px; background:var(--bg); }
+.batch-action-bar .batch-action-count { font-weight:600; }
+.batch-action-bar .batch-action-spacer { flex:1; }
+.batch-delete-overlay { position:fixed; inset:0; background:rgba(0,0,0,.55); display:flex; align-items:flex-start; justify-content:center; padding:32px 16px; overflow:auto; z-index:50; }
+.batch-delete-dialog { width:min(820px,100%); max-height:88vh; overflow:auto; margin:0; }
+.batch-delete-group { border-top:1px solid var(--border); padding-top:12px; margin-top:12px; }
+.batch-delete-group h3 { margin:0 0 4px; overflow-wrap:anywhere; }
+.batch-delete-metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:8px; margin:10px 0; }
+.batch-delete-metric { background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:8px 12px; font-size:13px; color:var(--muted); }
+.batch-delete-metric b { display:block; font-size:18px; margin-top:2px; color:inherit; }
+.batch-delete-blocked { color:#fb923c; }
+.batch-delete-jobs { margin:8px 0 0; padding-left:18px; }
+.batch-delete-jobs li { margin:2px 0; overflow-wrap:anywhere; }
+.batch-delete-actions { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-top:12px; }
+.batch-delete-confirm { display:flex; flex-wrap:wrap; align-items:center; gap:10px; width:100%; }
+.batch-delete-confirm p { width:100%; margin:0 0 4px; }
+.batch-delete-receipt { width:100%; }
+.batch-delete-ok { color:#4ade80; font-weight:600; margin:0 0 4px; }
+.batch-delete-error { display:flex; flex-wrap:wrap; align-items:center; gap:10px; width:100%; }
+.batch-delete-error p { width:100%; margin:0 0 4px; }

@@ -1,0 +1,487 @@
+"""Direct Flow API endpoints — for manual operations outside the queue."""
+from contextlib import nullcontext
+from uuid import UUID
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel
+from typing import Literal, Optional
+
+from agent.config import USE_BATCH_RPC, FLOW_PROJECT_ID, FLOW_ALLOW_DEGRADED
+from agent.services.flow_client import get_flow_client
+from agent.services.omni_flash import (
+    check_omni_flash_status,
+    generate_omni_flash_first_frame_video,
+    generate_omni_flash_first_last_video,
+    generate_omni_flash_text_video,
+    generate_omni_flash_video,
+)
+
+router = APIRouter(prefix="/flow", tags=["flow"])
+
+
+class GenerateImageRequest(BaseModel):
+    prompt: str
+    project_id: str
+    aspect_ratio: str = "IMAGE_ASPECT_RATIO_PORTRAIT"
+    user_paygate_tier: str = "PAYGATE_TIER_ONE"
+    character_media_ids: Optional[list[str]] = None
+
+
+class GenerateVideoRequest(BaseModel):
+    start_image_media_id: str
+    prompt: str
+    project_id: str
+    scene_id: str
+    aspect_ratio: str = "VIDEO_ASPECT_RATIO_PORTRAIT"
+    end_image_media_id: Optional[str] = None
+    user_paygate_tier: str = "PAYGATE_TIER_ONE"
+    # Backward compatible: legacy requests remain Veo unless explicitly set.
+    model_family: Literal["veo", "omni_flash"] = "veo"
+    duration_s: int = 8
+
+
+class GenerateVideoRefsRequest(BaseModel):
+    reference_media_ids: list[str]
+    prompt: str
+    project_id: str
+    scene_id: str
+    aspect_ratio: str = "VIDEO_ASPECT_RATIO_PORTRAIT"
+    user_paygate_tier: str = "PAYGATE_TIER_ONE"
+    # Backward compatible: existing callers keep the Veo R2V path unless they
+    # explicitly opt into Omni Flash.
+    model_family: Literal["veo", "omni_flash"] = "veo"
+    duration_s: int = 8
+
+
+class GenerateOmniFlashVideoRequest(BaseModel):
+    reference_media_ids: list[str]
+    prompt: str
+    project_id: str
+    scene_id: str = ""
+    duration_s: int = 8
+    aspect_ratio: str = "VIDEO_ASPECT_RATIO_PORTRAIT"
+    user_paygate_tier: str = "PAYGATE_TIER_ONE"
+
+
+class GenerateOmniFlashTextVideoRequest(BaseModel):
+    prompt: str
+    project_id: str
+    scene_id: str = ""
+    duration_s: int = 8
+    aspect_ratio: str = "VIDEO_ASPECT_RATIO_PORTRAIT"
+    user_paygate_tier: str = "PAYGATE_TIER_ONE"
+
+
+class UpscaleVideoRequest(BaseModel):
+    media_id: str
+    scene_id: str
+    aspect_ratio: str = "VIDEO_ASPECT_RATIO_PORTRAIT"
+    resolution: str = "VIDEO_RESOLUTION_4K"
+
+
+class UploadImageRequest(BaseModel):
+    file_path: str  # absolute path to local image file
+    project_id: str = ""
+    file_name: str = "image.png"
+
+
+class CheckStatusRequest(BaseModel):
+    operations: list[dict] = []
+    # Omni/workflow-mode callers should pass workflow descriptors instead of
+    # operation handles. If workflows is set, /check-status automatically uses
+    # authenticated Flow project polling.
+    workflows: Optional[list[dict]] = None
+    project_id: str = ""
+    include_encoded_video: bool = False
+
+
+class CheckOmniStatusRequest(BaseModel):
+    workflows: list[dict]
+    project_id: str = ""
+    include_encoded_video: bool = False
+
+
+class EditImageRequest(BaseModel):
+    prompt: str
+    source_media_id: str
+    project_id: str
+    aspect_ratio: str = "IMAGE_ASPECT_RATIO_PORTRAIT"
+    user_paygate_tier: str = "PAYGATE_TIER_ONE"
+
+
+@router.get("/status")
+async def extension_status():
+    """Extension health, and which transport it is being asked to speak.
+
+    `flow_key_present` is a legacy-path signal: the batchexecute path has no
+    bearer token at all, so false is expected there rather than a fault.
+    """
+    client = get_flow_client()
+    return {
+        "connected": client.connected,
+        "transport": "batch" if USE_BATCH_RPC else "legacy_rest",
+        "flow_project_id": FLOW_PROJECT_ID or None,
+        "allow_degraded": FLOW_ALLOW_DEGRADED,
+        "flow_key_present": client._flow_key is not None,
+    }
+
+
+@router.get("/credits")
+async def get_credits():
+    """Get user credits from Google Flow."""
+    client = get_flow_client()
+    if not client.connected:
+        raise HTTPException(503, "Extension not connected")
+    result = await client.get_credits()
+    if result.get("error"):
+        raise HTTPException(502, result["error"])
+    return result.get("data", result)
+
+
+@router.post("/generate-image")
+async def generate_image(body: GenerateImageRequest):
+    """Generate image directly (bypasses queue)."""
+    client = get_flow_client()
+    if not client.connected:
+        raise HTTPException(503, "Extension not connected")
+    result = await client.generate_images(**body.model_dump())
+    if result.get("error") or (isinstance(result.get("status"), int) and result["status"] >= 400):
+        raise HTTPException(result.get("status", 502), result.get("error", result.get("data")))
+    return result.get("data", result)
+
+
+@router.post("/generate-video")
+async def generate_video(body: GenerateVideoRequest):
+    """Submit frame-conditioned video generation using Veo or Omni Flash.
+
+    Existing callers default to Veo. For Omni set ``model_family=omni_flash``
+    and ``duration_s`` to 4/6/8/10. With only ``start_image_media_id`` the
+    request uses Omni First frame. When ``end_image_media_id`` is also present,
+    it uses Omni First+Last frames.
+
+    Batch Omni first-frame returns ``flowkitPolling.operations`` and uses the
+    existing batch operation poller. First+Last remains blocked on batch;
+    legacy Omni responses use ``flowkitPolling.workflows``.
+    """
+    client = get_flow_client()
+    if not client.connected:
+        raise HTTPException(503, "Extension not connected")
+
+    if body.model_family == "omni_flash":
+        try:
+            common = dict(
+                start_image_media_id=body.start_image_media_id,
+                prompt=body.prompt,
+                project_id=body.project_id,
+                scene_id=body.scene_id,
+                duration_s=body.duration_s,
+                aspect_ratio=body.aspect_ratio,
+                user_paygate_tier=body.user_paygate_tier,
+            )
+            if body.end_image_media_id:
+                result = await generate_omni_flash_first_last_video(
+                    end_image_media_id=body.end_image_media_id,
+                    **common,
+                )
+            else:
+                result = await generate_omni_flash_first_frame_video(**common)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    else:
+        result = await client.generate_video(
+            **body.model_dump(exclude={"model_family", "duration_s"}, exclude_none=True)
+        )
+
+    if result.get("error") or (isinstance(result.get("status"), int) and result["status"] >= 400):
+        raise HTTPException(result.get("status", 502), result.get("error", result.get("data")))
+    return result.get("data", result)
+
+
+@router.post("/generate-video-refs")
+async def generate_video_refs(body: GenerateVideoRefsRequest):
+    """Submit reference-to-video generation using Veo or Gemini Omni Flash.
+
+    Existing requests default to ``model_family=veo``. Set
+    ``model_family=omni_flash`` and ``duration_s`` to 4/6/8/10 to use Omni.
+    Omni responses include ``flowkitPolling.workflows``; poll those workflows,
+    not the operation-looking handles in the raw Flow response.
+    """
+    client = get_flow_client()
+    if not client.connected:
+        raise HTTPException(503, "Extension not connected")
+
+    if body.model_family == "omni_flash":
+        try:
+            result = await generate_omni_flash_video(
+                reference_media_ids=body.reference_media_ids,
+                prompt=body.prompt,
+                project_id=body.project_id,
+                scene_id=body.scene_id,
+                duration_s=body.duration_s,
+                aspect_ratio=body.aspect_ratio,
+                user_paygate_tier=body.user_paygate_tier,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    else:
+        result = await client.generate_video_from_references(
+            **body.model_dump(exclude={"model_family", "duration_s"})
+        )
+
+    if result.get("error") or (isinstance(result.get("status"), int) and result["status"] >= 400):
+        raise HTTPException(result.get("status", 502), result.get("error", result.get("data")))
+    return result.get("data", result)
+
+
+@router.post("/generate-video-omni-text")
+async def generate_video_omni_text(body: GenerateOmniFlashTextVideoRequest):
+    """Submit Omni 1.1 Flash text-to-video on flow.google.com.
+
+    Durations 4/6/8/10 seconds map to Flow's ``abra_t2v_<N>s`` models.
+    """
+    client = get_flow_client()
+    if not client.connected:
+        raise HTTPException(503, "Extension not connected")
+    try:
+        result = await generate_omni_flash_text_video(**body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if result.get("error") or (
+        isinstance(result.get("status"), int) and result["status"] >= 400
+    ):
+        raise HTTPException(
+            result.get("status", 502),
+            result.get("error", result.get("data")),
+        )
+    return result.get("data", result)
+
+
+@router.post("/generate-video-omni")
+async def generate_video_omni(body: GenerateOmniFlashVideoRequest):
+    """Submit Gemini Omni Flash reference-to-video generation.
+
+    The response includes ``flowkitPolling.workflows`` for the correct
+    workflow/media polling path.
+    """
+    client = get_flow_client()
+    if not client.connected:
+        raise HTTPException(503, "Extension not connected")
+    try:
+        result = await generate_omni_flash_video(**body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if result.get("error") or (isinstance(result.get("status"), int) and result["status"] >= 400):
+        raise HTTPException(result.get("status", 502), result.get("error", result.get("data")))
+    return result.get("data", result)
+
+
+@router.post("/upscale-video")
+async def upscale_video(body: UpscaleVideoRequest):
+    """Submit video upscale (returns operations for polling)."""
+    client = get_flow_client()
+    if not client.connected:
+        raise HTTPException(503, "Extension not connected")
+    result = await client.upscale_video(**body.model_dump())
+    if result.get("error") or (isinstance(result.get("status"), int) and result["status"] >= 400):
+        raise HTTPException(result.get("status", 502), result.get("error", result.get("data")))
+    return result.get("data", result)
+
+
+@router.post("/check-status")
+async def check_status(body: CheckStatusRequest):
+    """Check operation status or workflow/media status from a submit receipt.
+
+    Veo and batch Omni first-frame: pass ``operations``.
+    Omni text/legacy: pass ``workflows`` from ``flowkitPolling.workflows``.
+    """
+    client = get_flow_client()
+    if not client.connected:
+        raise HTTPException(503, "Extension not connected")
+
+    if body.workflows:
+        try:
+            return await check_omni_flash_status(
+                body.workflows,
+                include_encoded_video=body.include_encoded_video,
+                project_id=body.project_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(502, str(exc)) from exc
+
+    if not body.operations:
+        raise HTTPException(400, "Provide operations for Veo or workflows for Omni Flash")
+
+    result = await client.check_video_status(body.operations)
+    if result.get("error"):
+        raise HTTPException(502, result["error"])
+    if isinstance(result.get("status"), int) and result["status"] >= 400:
+        raise HTTPException(result["status"], result.get("data", "Flow polling failed"))
+    return result.get("data", result)
+
+
+@router.post("/check-omni-status")
+async def check_omni_status(body: CheckOmniStatusRequest):
+    """Poll Gemini Omni Flash jobs via workflow primary media IDs."""
+    client = get_flow_client()
+    if not client.connected:
+        raise HTTPException(503, "Extension not connected")
+    try:
+        return await check_omni_flash_status(
+            body.workflows,
+            include_encoded_video=body.include_encoded_video,
+            project_id=body.project_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@router.post("/refresh-urls/{project_id}")
+async def refresh_project_urls(project_id: str):
+    """Bulk refresh all media URLs for a project via per-media get_media calls."""
+    client = get_flow_client()
+    if not client.connected:
+        raise HTTPException(503, "Extension not connected")
+    result = await client.refresh_project_urls(project_id)
+    if result.get("error"):
+        raise HTTPException(502, result["error"])
+    return result
+
+
+@router.get("/project-media/{project_id}")
+async def project_media_window(project_id: str, match: str,
+                               connection_id: UUID | None = None,
+                               tab_id: int | None = Query(default=None, ge=0),
+                               validation_only: bool = False):
+    """Read-only 800 UTF-16 code-unit window, or opt-in sanitized RPC validation.
+
+    The listing is tens of MB and grows with every generation, so the whole
+    body is cut down around ``match`` inside the tab (the same trick
+    ``_media_id_for`` uses) and the raw window is returned for the operator's
+    read-only reconciliation work. Validation returns metadata only, parsed in
+    the tab before truncation. No submission, no captcha, no generation.
+    """
+    from agent.services import flow_batch as fb
+    client = get_flow_client()
+    if not client.connected:
+        raise HTTPException(503, "Extension not connected")
+    from agent.services.flow_target import check_project, target_scope
+    target = None
+    if validation_only and (connection_id is None or tab_id is None):
+        raise HTTPException(422, 'Validation requires connection_id and tab_id')
+    if (connection_id is None) != (tab_id is None):
+        raise HTTPException(422, "Provide both connection_id and tab_id")
+    if connection_id is not None:
+        listing = await client.list_flow_tabs()
+        bindings = [tab['binding'] for tab in listing['tabs']
+                    if tab['binding']['connection_id'] == str(connection_id)
+                    and tab['binding']['tab_id'] == tab_id]
+        if len(bindings) != 1:
+            raise HTTPException(409, "FLOW_TARGET_STALE")
+        try:
+            target = check_project(bindings[0], project_id)
+        except ValueError as exc:
+            raise HTTPException(409, "FLOW_TARGET_PROJECT_MISMATCH") from exc
+    # Request-local only; existing transport rechecks connection/tab and forbids failover.
+    with target_scope(target) if target is not None else nullcontext():
+        result = await client.batch_rpc(
+            fb.RPC_PROJECT_MEDIA, fb.project_media_request(project_id),
+            match=match, timeout=120, **({'validation_only': True} if validation_only else {}))
+    if validation_only:
+        summary = dict(google_http_status=None, rpc_id=fb.RPC_PROJECT_MEDIA,
+                       outcome='unknown', reason='invalid_metadata')
+        value = result.get('validation')
+        if isinstance(value, dict):
+            status = value.get('google_http_status')
+            outcome, reason = value.get('outcome'), value.get('reason')
+            reasons = {'validated', 'http_error', 'rpc_error', 'rpc_payload_error', 'invalid_response',
+                       'rpc_not_found', 'ambiguous_rpc', 'invalid_payload', 'transport_error', 'invalid_request'}
+            if ((status is None or type(status) is int and 100 <= status <= 599)
+                    and value.get('rpc_id') == fb.RPC_PROJECT_MEDIA
+                    and outcome in ('success', 'error', 'unknown') and isinstance(reason, str) and reason in reasons
+                    and (outcome != 'success' or status == 200 and reason == 'validated')):
+                summary = dict(google_http_status=status, rpc_id=fb.RPC_PROJECT_MEDIA,
+                               outcome=outcome, reason=reason)
+        return summary
+    if result.get("error"):
+        raise HTTPException(502, result["error"])
+    return {"project_id": project_id, "match": match,
+            "status": result.get("status"), "data": result.get("data") or ""}
+
+
+@router.get("/media/{media_id}")
+async def get_media(media_id: str, connection_id: UUID | None = None,
+                    tab_id: int | None = Query(default=None, ge=0),
+                    project_id: UUID | None = None):
+    """Get media metadata + fresh signed URL from Google Flow.
+
+    Returns the raw response which may contain ``video.encodedVideo`` for
+    workflow-backed video generations.
+    """
+    client = get_flow_client()
+    if not client.connected:
+        raise HTTPException(503, "Extension not connected")
+    from agent.services.flow_target import check_project, target_scope
+    target = None
+    supplied = (connection_id is not None, tab_id is not None, project_id is not None)
+    if any(supplied) and not all(supplied):
+        raise HTTPException(422, "Provide connection_id, tab_id and project_id together")
+    if connection_id is not None:
+        listing = await client.list_flow_tabs()
+        bindings = [tab['binding'] for tab in listing['tabs']
+                    if tab['binding']['connection_id'] == str(connection_id)
+                    and tab['binding']['tab_id'] == tab_id]
+        if len(bindings) != 1:
+            raise HTTPException(409, "FLOW_TARGET_STALE")
+        try:
+            target = check_project(bindings[0], project_id)
+        except ValueError as exc:
+            raise HTTPException(409, "FLOW_TARGET_PROJECT_MISMATCH") from exc
+    with target_scope(target) if target is not None else nullcontext():
+        result = await client.get_media(media_id)
+    if result.get("error"):
+        raise HTTPException(502, result["error"])
+    status = result.get("status", 200)
+    if isinstance(status, int) and status >= 400:
+        raise HTTPException(status, result.get("data", "Media not found"))
+    return result.get("data", result)
+
+
+@router.post("/edit-image")
+async def edit_image(body: EditImageRequest):
+    """Edit an existing image using IMAGE_INPUT_TYPE_BASE_IMAGE (bypasses queue)."""
+    client = get_flow_client()
+    if not client.connected:
+        raise HTTPException(503, "Extension not connected")
+    result = await client.edit_image(
+        body.prompt, body.source_media_id, body.project_id,
+        aspect_ratio=body.aspect_ratio,
+        user_paygate_tier=body.user_paygate_tier,
+    )
+    if result.get("error") or (isinstance(result.get("status"), int) and result["status"] >= 400):
+        raise HTTPException(result.get("status", 502), result.get("error", result.get("data")))
+    return result.get("data", result)
+
+
+@router.post("/upload-image")
+async def upload_image(body: UploadImageRequest):
+    """Upload a local image file to Google Flow and get a media_id."""
+    import base64, mimetypes
+    client = get_flow_client()
+    if not client.connected:
+        raise HTTPException(503, "Extension not connected")
+    try:
+        with open(body.file_path, "rb") as f:
+            image_bytes = f.read()
+    except FileNotFoundError:
+        raise HTTPException(404, f"File not found: {body.file_path}")
+    b64 = base64.b64encode(image_bytes).decode()
+    mime = mimetypes.guess_type(body.file_path)[0] or "image/png"
+    result = await client.upload_image(b64, mime_type=mime, project_id=body.project_id, file_name=body.file_name)
+    if result.get("error") or (isinstance(result.get("status"), int) and result["status"] >= 400):
+        raise HTTPException(result.get("status", 502), result.get("error", result.get("data")))
+    media_id = result.get("_mediaId")
+    return {"media_id": media_id, "raw": result.get("data", result)}

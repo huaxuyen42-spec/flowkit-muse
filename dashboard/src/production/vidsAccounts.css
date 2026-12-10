@@ -1,0 +1,43 @@
+/* Google Vids account configuration (Issue #8 step 2). Display only: the panel
+   renders stored configuration and read-only LAB identity/quota evidence. */
+.vids-accounts { display: grid; gap: 10px; position: relative; min-width: 0; }
+.vids-accounts h2, .vids-accounts h3 { margin: 0; }
+.vids-accounts h2 { font-size: 15px; }
+.vids-accounts h3 { font-size: 13px; }
+.vids-accounts p { margin: 0; }
+/* One default row: account select — real toggle — management link — save. */
+.vids-accounts-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.production .vids-accounts-primary { display: flex; align-items: center; gap: 8px; flex: 1; min-width: min(260px, 100%); margin: 0 !important; font-size: 13px; font-weight: 500; white-space: nowrap; }
+.vids-accounts-primary select { flex: 1; min-width: 200px; }
+.production .vids-switch { display: flex; align-items: center; gap: 8px; margin: 0 !important; font-size: 13px; cursor: pointer; white-space: nowrap; }
+.production .vids-switch input { position: absolute; top: 0; left: 0; width: 1px; height: 1px; padding: 0; margin: 0; opacity: 0; }
+.vids-switch-track { position: relative; flex: 0 0 auto; width: 34px; height: 20px; border-radius: 999px; background: #3a4351; transition: background .15s; }
+.vids-switch-thumb { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform .15s; }
+.vids-switch input:checked + .vids-switch-track { background: var(--accent); }
+.vids-switch input:checked + .vids-switch-track .vids-switch-thumb { transform: translateX(14px); }
+.vids-switch input:focus-visible + .vids-switch-track { outline: 2px solid var(--accent); outline-offset: 2px; }
+.vids-switch input:disabled ~ * { opacity: .5; }
+.vids-switch-text { display: flex; align-items: center; gap: 6px; }
+.vids-switch-text strong { padding: 1px 7px; border: 1px solid var(--border); border-radius: 999px; color: #a0aec0; font-size: 11px; font-weight: 600; }
+.vids-switch-text strong.on { border-color: #3fb950; color: #3fb950; }
+.vids-accounts-manage { font-size: 13px; white-space: nowrap; }
+.vids-accounts-switch { padding: 6px 10px; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 8px; color: #cbd5e1; font-size: 12px; }
+.vids-accounts-switch.state-stopped, .vids-accounts-switch.state-unknown { border-left-color: #f0b429; color: #f0b429; }
+.vids-accounts-hint { color: #a0aec0; font-size: 12px; }
+.vids-accounts-dirty { color: #f0b429; font-size: 12px; }
+.vids-accounts-backups { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+.vids-accounts-backups ol { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.vids-accounts-backups li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; flex-wrap: wrap; }
+.vids-accounts-backups li small { display: block; color: #a0aec0; font-size: 11px; }
+.vids-accounts-actions { display: flex; gap: 6px; }
+.vids-accounts-add { display: flex; gap: 8px; flex-wrap: wrap; }
+.vids-accounts-add select { flex: 1; min-width: 220px; }
+.vids-accounts-history { border-top: 1px solid var(--border); padding-top: 8px; }
+.vids-accounts-history summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+.vids-accounts-history[open] summary { margin-bottom: 8px; }
+.vids-accounts-table-wrap { overflow-x: auto; }
+.vids-accounts-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.vids-accounts-table th, .vids-accounts-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+.vids-accounts-table th { color: #a0aec0; font-weight: 600; white-space: nowrap; }
+.vids-accounts-table small { color: #a0aec0; }
+.vids-accounts-compact { padding: 12px !important; }

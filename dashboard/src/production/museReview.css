@@ -1,0 +1,22 @@
+.muse-scheduler { border: 1px solid var(--border, #2a2f3a); border-radius: 10px; padding: 12px; margin: 12px 0; display: grid; gap: 10px; }
+.muse-scheduler-head { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.muse-scheduler-head .production-actions { margin-left: auto; }
+.muse-accounts { border: 0; padding: 0; margin: 0; display: grid; gap: 8px; }
+.muse-accounts legend { font-weight: 600; margin-bottom: 6px; }
+.muse-accounts ul, .muse-pool ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+.muse-accounts li, .muse-pool li { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 6px 8px; border-radius: 8px; background: rgba(127, 127, 127, 0.08); }
+.muse-accounts li.muse-account-off { opacity: 0.75; }
+.muse-accounts small, .muse-pool small { opacity: 0.85; }
+.muse-workers { display: inline-flex; gap: 6px; align-items: center; }
+.muse-workers input { width: 80px; }
+.muse-task { display: block; opacity: 0.85; }
+.muse-hint { opacity: 0.85; }
+.muse-accounts-head { display: flex; align-items: center; gap: 10px; }
+.muse-accounts-head legend { margin: 0; }
+.muse-advanced { display: grid; gap: 6px; }
+.muse-advanced summary { cursor: pointer; font-weight: 600; }
+.muse-advanced small { opacity: 0.8; }
+.muse-gateway { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 8px 0; padding: 8px 10px; border-radius: 8px; background: rgba(127, 127, 127, 0.08); }
+.muse-gateway .production-actions { margin-left: auto; }
+.muse-gateway small { opacity: 0.8; }
+.muse-gateway-off { display: grid; gap: 6px; }

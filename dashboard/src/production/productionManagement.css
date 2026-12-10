@@ -1,0 +1,56 @@
+/* Scoped listing styles. The app main remains the only page scroller. */
+.production.production-management{max-width:1440px;font-family:'Geist Variable',sans-serif;--muted:#a0aec0}
+.management-header{display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap;margin:12px 0 20px}
+.management-header h1{margin-top:4px}.management-eyebrow{font-size:11px;letter-spacing:.12em;font-weight:700;color:var(--accent)}.management-header p{margin-bottom:0}
+.management-navigation{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:24px}.management-navigation nav{display:flex;gap:18px;flex-wrap:wrap;font-size:13px}
+.production-management .production-connection{margin:0;gap:14px;padding:6px 10px;border-radius:6px}
+.management-metrics{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px}.management-metrics>div{display:flex;flex-direction:column;gap:4px;padding:14px 18px;background:var(--surface);border:1px solid var(--border);border-radius:12px}.management-metrics span{font-size:12px;color:var(--muted)}.management-metrics strong{font-size:26px;line-height:1.3;font-variant-numeric:tabular-nums}
+.production-management .management-scope{font-size:12px;margin:10px 0 24px}
+.management-toolbar{display:flex;flex-wrap:wrap;align-items:end;gap:12px;padding:16px;background:var(--surface);border:1px solid var(--border);border-radius:12px}
+.production-management .management-toolbar label{font-size:12px;margin:0;min-width:150px;flex:1}.production-management .management-toolbar .management-search{flex:2;min-width:210px}.production-management .management-toolbar select,.production-management .management-toolbar input{margin-top:6px;height:40px;font-size:13px;min-width:0}
+.management-view{display:flex;gap:4px}.management-selection{flex-basis:100%;display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding-top:8px;border-top:1px solid var(--border);font-size:12px}.management-selection>span{margin-right:auto}
+.management-batch-note{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:8px 0 18px;color:var(--muted);font-size:12px}.management-batch-note a{color:var(--text)}
+.management-execution{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:12px 16px;border:1px solid var(--border);border-radius:10px;margin-bottom:18px}.management-execution strong{font-size:13px}.management-execution small{display:block;color:var(--muted);font-size:12px}
+.management-jobs{display:grid;gap:8px}.management-job{display:grid;grid-template-columns:20px minmax(150px,1.6fr) minmax(100px,.8fr) minmax(240px,1.6fr) 115px 64px;align-items:center;gap:16px;padding:16px;border:1px solid var(--border);border-radius:10px;background:var(--surface);min-width:0}.management-job:hover{border-color:var(--muted)}.management-job>*{min-width:0}
+.production-management .management-job h2{font-size:14px;margin:0 0 4px;line-height:1.5;overflow-wrap:anywhere}.management-job .production-check{margin:0!important}.management-parent{display:flex;flex-direction:column;font-size:12px;color:var(--muted);overflow-wrap:anywhere}.management-parent a{text-decoration:underline;text-underline-offset:3px}.management-job small{font-size:12px}
+.management-status{display:inline-block;border:1px solid var(--border);border-radius:6px;padding:3px 8px;font-size:12px;line-height:1.5}.management-status[data-status='COMPLETED']{color:#87dfb0;background:#193b2b;border-color:#31583e}.management-status[data-status='FAILED']{color:#ffb1ac;background:#422727;border-color:#67413e}.management-status[data-status='PREPARING'],.management-status[data-status='GENERATING_IMAGE'],.management-status[data-status='GENERATING_CLIPS'],.management-status[data-status='FINALIZING']{color:#acd6ff;background:#213747;border-color:#385871}.management-status[data-status='WAITING_CONNECTION']{color:#f4d38e;background:#403720;border-color:#685832}.management-archived{display:block;color:var(--muted)}
+.management-progress{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;font-size:12px}.management-progress dt{color:var(--muted);margin-bottom:3px}.management-progress dd{margin:0}.management-time{font-size:12px;color:var(--muted)}.management-open{font-size:12px;font-weight:600}
+.management-cards{grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:16px}.management-cards .management-job{grid-template-columns:20px minmax(0,1fr);align-content:start;align-items:start;padding:20px}.management-cards .management-job>div:not(.management-job-title),.management-cards .management-progress{grid-column:1/-1}.management-cards .management-progress{border-top:1px solid var(--border);padding-top:12px}.management-cards .management-time{grid-column:1/-1}.management-cards .management-open{grid-column:1/-1;justify-self:end}
+.management-message{padding:24px;border:1px solid var(--border);border-radius:12px;background:var(--surface)}
+@media(max-width:1200px){.management-list .management-job{grid-template-columns:20px minmax(150px,1fr) minmax(120px,.6fr);gap:10px 14px}.management-list .management-progress{grid-column:2;grid-row:2}.management-list .management-time{grid-column:3;grid-row:2}.management-list .management-open{grid-column:3;justify-self:end}}
+@media(max-width:700px){.management-header{gap:14px}.management-header .production-actions{justify-content:flex-start}.management-metrics{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.management-metrics>div{padding:10px}.management-metrics strong{font-size:22px}.management-toolbar{padding:12px}.production-management .management-toolbar label,.production-management .management-toolbar .management-search{min-width:0;flex-basis:100%}.management-execution .production-actions{justify-content:flex-start}.management-execution .production-actions button{white-space:normal;height:auto;min-height:36px}.management-list .management-job{grid-template-columns:20px minmax(0,1fr);padding:14px;gap:10px}.management-list .management-job>div:not(.management-job-title){grid-column:2}.management-list .management-progress,.management-list .management-time{grid-column:2;grid-row:auto}.management-list .management-open{grid-column:2}.management-cards{grid-template-columns:minmax(0,1fr)}}
+/* The unchanged sidebar also occupies space on phones; wrap within the remaining content width. */
+@media(max-width:700px){
+  .production-management{overflow-wrap:anywhere}
+  .management-header>*,.management-navigation>*,.management-toolbar>*,.management-execution>*{min-width:0;max-width:100%}
+  .production-management button{max-width:100%;white-space:normal;height:auto;min-height:32px}
+  .management-header .production-actions>a{max-width:100%;white-space:normal;height:auto;min-height:36px;text-align:center}
+  .management-selection button{padding-left:4px;padding-right:4px}
+}
+@media(max-width:500px){
+  .management-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .management-list .management-job>div:not(.management-job-title),.management-list .management-progress,.management-list .management-time,.management-list .management-open{grid-column:1/-1}
+  .management-progress{grid-template-columns:minmax(0,1fr)}
+  .management-progress>div{display:flex;justify-content:space-between;gap:8px}
+  .management-progress dt,.management-progress dd{min-width:0}
+  .management-view{flex-wrap:wrap}
+}
+.management-eligibility-reason{display:block;color:var(--muted)}
+.management-selection-info{flex-basis:100%;color:var(--muted);line-height:1.6}
+.management-advanced{flex-basis:100%;border-top:1px solid var(--border);padding-top:10px;font-size:13px}
+.management-advanced summary{cursor:pointer;color:var(--muted)}
+.management-confirm{width:min(680px,calc(100vw - 32px));max-width:680px!important;max-height:calc(100dvh - 32px);font-family:'Geist Variable',sans-serif;grid-template-rows:auto auto minmax(0,1fr) auto;background:var(--surface);color:var(--text)}
+.management-confirm-body{overflow-y:auto;min-height:0;overflow-wrap:anywhere;line-height:1.6}
+.management-confirm-body p{margin:0 0 14px;color:var(--muted)}
+.management-confirm-body p[role=alert]{color:#ffbeaf}
+.management-confirm-counts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:14px 0}
+.management-confirm-counts>div{padding:10px;background:var(--card);border:1px solid var(--border);border-radius:8px}
+.management-confirm-counts dt{font-size:12px;color:var(--muted)}.management-confirm-counts dd{font-size:20px;margin:0}
+.management-confirm-body ul{padding:0;list-style:none;margin:12px 0}.management-confirm-body li{border-top:1px solid var(--border);padding:10px 0}.management-confirm-body li span{display:block;color:var(--muted);font-size:12px}
+.management-confirm-actions{display:flex;justify-content:flex-end;gap:10px}.management-confirm-actions button{white-space:normal;min-height:36px;height:auto}
+@media(max-width:500px){.management-confirm{padding:14px}.management-confirm-actions{flex-wrap:wrap}.management-confirm-counts{gap:6px}}
+.management-confirm{transition:none;animation:none}
+/* Keep absolute sr-only checkbox labels inside the page scroller's containing block. */
+.production-management .production-check{position:relative}
+
+.management-job-actions{display:flex;flex-direction:column;align-items:stretch;gap:8px;min-width:0}.management-job-actions .job-management-trigger{white-space:normal;height:auto;min-height:32px;padding:4px;font-size:11px;overflow-wrap:anywhere}

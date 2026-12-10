@@ -1,0 +1,42 @@
+NOTICE — FlowKit Muse
+
+1. Original Upstream Project and License
+----------------------------------------
+This distribution is derived from Flow Kit (upstream: crisng95/flowkit),
+licensed under the MIT License:
+
+  Copyright (c) 2026 tuannguyenhoangit-droid
+
+The original MIT LICENSE file is preserved verbatim in LICENSE at the root
+of this repository.
+
+2. Companion Component
+----------------------
+FlowKit Muse communicates over localhost with Muse Gateway, a separate
+repository derived from czg86389-hub/muse2api (MIT License,
+Copyright (c) 2026 MUSE2API Authors). Muse Gateway is distributed in its
+own repository with its own LICENSE and NOTICE files.
+
+3. Summary of Key Modifications in This Distribution
+----------------------------------------------------
+- Production Studio batch management center, phased image review, video
+  review, completed videos library, storage/cleanup dry-run workflow, and
+  delivery library.
+- Flow x Muse workflow: Google Flow image generation paired with multi-account
+  Muse clip generation, shared account lease scheduling, and optional pinned
+  Muse image generation behind explicit safety gates.
+- Portable runtime configuration (relative/env-based paths, pinned safety
+  gates, and removal of embedded legacy Google API key default).
+- Configurable UI display mode (`FLOWKIT_MODES`, release default `MUSE`) via
+  `GET /api/production/ui-config` with fail-closed UI loading.
+- Portable Windows setup (`setup.ps1`) and loopback-only launcher
+  (`start_flowkit.bat` / `scripts/launch_flowkit.py`) with plain-data `.env`
+  parsing and in-memory key handoff from Muse Gateway's `.env`.
+- Sanitized source export pipeline recording exact commit provenance in
+  `RELEASE_SOURCE`.
+
+4. Third-Party Services Disclaimer
+----------------------------------
+Google Flow, Muse, and related browser services are third-party platforms not
+affiliated with this project. Operators are solely responsible for supplying
+their own accounts and complying with applicable third-party terms of service.

@@ -1,0 +1,12 @@
+.bulk-final-download { padding: 18px; border: 1px solid var(--border); border-radius: 12px; background: var(--card); min-width: 0; }
+.bulk-folder-info { display:flex; align-items:center; gap:12px; min-width:0; }
+.bulk-folder-info > svg { flex-shrink:0; width:24px; height:24px; }
+.bulk-folder-ready { color:#22c55e; }
+.bulk-folder-info > div { min-width:0; overflow-wrap:anywhere; }
+.bulk-folder-info strong { font-weight:600; }
+.bulk-folder-info p,.bulk-download-hint { color:var(--muted-foreground); font-size:13px; margin:4px 0 0; }
+.bulk-final-download [data-slot=button] { min-height:40px; height:auto; padding:10px 16px; gap:8px; white-space:normal; max-width:100%; }
+.bulk-final-download .bulk-download-primary { background:#16a34a; color:white; border-color:#16a34a; }
+.bulk-final-download .bulk-download-primary:hover { background:#15803d; }
+.bulk-download-status { font-size:13px; overflow-wrap:anywhere; margin:0; }
+.bulk-download-status:empty { display:none; }

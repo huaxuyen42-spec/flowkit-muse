@@ -1,0 +1,5 @@
+.phased-review .phased-video-grid { grid-template-columns: repeat(auto-fill, minmax(178px, 1fr)); }
+.phased-video-grid .phased-thumb { width:100%; padding:0; overflow:hidden; }
+.phased-video-grid .phased-card { padding:6px; gap:4px; }
+.phased-video-grid .phased-group-start { border-left-width:1px; }
+@media (max-width:800px) { .phased-review .phased-video-grid { grid-template-columns:repeat(auto-fill,minmax(140px,1fr)); } }

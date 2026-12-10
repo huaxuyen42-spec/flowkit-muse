@@ -1,0 +1,1219 @@
+/**
+ * Flow Kit — Chrome Extension Background Service Worker
+ *
+ * Connects to local Python agent via WebSocket (agent runs WS server).
+ * Mints reCAPTCHA and runs Flow's batchexecute RPCs inside the Flow tab.
+ *
+ * Flow moved to flow.google.com in September 2026 and stopped minting the
+ * `Bearer ya29.…` the old REST host needed. The current path is `batch_rpc`:
+ * the agent builds an `f.req` envelope, this worker mints a captcha for it and
+ * runs the POST in the page's MAIN world, where the `at` CSRF token lives.
+ * The bearer capture and `api_request` proxy below are the legacy path, kept
+ * for USE_BATCH_RPC=0 and for an old pinned labs.google tab.
+ */
+
+// A missing/broken endpoint file aborts worker startup; never fall back.
+importScripts('endpoints.js');
+const { ws: AGENT_WS_URL, http: AGENT_HTTP_URL } = globalThis.FLOW_ENDPOINTS;
+// Account-unverified ("non-/u/N/") explicit-tab binding. Each runtime carries its
+// OWN packaged opt-in key pinned to that runtime's ports, so Staging and Production
+// are independent: neither key can enable the other, and Production can never be
+// mistaken for Staging. Default OFF — a normal Production endpoints.js ships neither
+// key, so this stays false and only the verified /u/N/ path remains.
+const EXPLICIT_TAB_ACK = 'ACCOUNT_UNVERIFIED_ACCEPTED';
+const STAGING_EXPLICIT_TAB = globalThis.FLOW_ENDPOINTS.phasedLiveExplicitTab === EXPLICIT_TAB_ACK &&
+  AGENT_WS_URL === 'ws://127.0.0.1:19222' && AGENT_HTTP_URL === 'http://127.0.0.1:18100';
+const PROD_EXPLICIT_TAB = globalThis.FLOW_ENDPOINTS.prodExplicitTab === EXPLICIT_TAB_ACK &&
+  AGENT_WS_URL === 'ws://127.0.0.1:9222' && AGENT_HTTP_URL === 'http://127.0.0.1:8100';
+const PHASED_LIVE_EXPLICIT_TAB = STAGING_EXPLICIT_TAB || PROD_EXPLICIT_TAB;
+if (!/^ws:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(AGENT_WS_URL) ||
+    !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(AGENT_HTTP_URL) ||
+    Number(new URL(AGENT_WS_URL).port) > 65535 || Number(new URL(AGENT_HTTP_URL).port) > 65535) {
+  throw new Error('Invalid packaged Flow Kit endpoints');
+}
+
+// labs.google/fx/tools/flow still resolves but redirects here, so in practice a
+// signed-in tab is only ever flow.google.com/*. The legacy patterns stay for an
+// old pinned tab. Every tab lookup in this file goes through this list.
+const flowUrls = [
+  'https://flow.google.com/*',
+  'https://labs.google/fx/tools/flow*',
+  'https://labs.google/fx/*/tools/flow*',
+];
+const FLOW_TAB_URL = 'https://flow.google.com/';
+
+let ws = null;
+// Ephemeral identity for this exact extension WebSocket, never a Google identity.
+let flowConnectionId = null;
+let flowKey = null;
+let callbackSecret = null;  // Auth secret for HTTP callback, received from server on WS connect
+let state = 'off'; // off | idle | running
+let manualDisconnect = false;
+let metrics = {
+  tokenCapturedAt: null,
+  requestCount: 0,   // captcha-consuming requests only (gen image/video/upscale)
+  successCount: 0,
+  failedCount: 0,
+  lastError: null,
+};
+
+// ─── URL → Log Type Classifier ─────────────────────────────
+
+// Visible log types — only these appear in the request log
+const _VISIBLE_TYPES = new Set(['GEN_IMG', 'GEN_VID', 'GEN_VID_REF', 'UPSCALE', 'TRACKING', 'URL_REFRESH']);
+
+function _classifyApiUrl(url) {
+  if (url.includes('uploadImage'))                     return 'UPLOAD';
+  if (url.includes('batchGenerateImages'))              return 'GEN_IMG';
+  if (url.includes('UpsampleVideo'))                   return 'UPSCALE';
+  if (url.includes('ReferenceImages'))                 return 'GEN_VID_REF';
+  if (url.includes('batchAsyncGenerateVideo'))          return 'GEN_VID';
+  if (url.includes('batchCheckAsync'))                  return 'POLL';
+  if (url.includes('upsampleImage'))                   return 'UPS_IMG';
+  if (url.includes('/media/'))                         return 'MEDIA';
+  if (url.includes('/credits'))                        return 'CREDITS';
+  return 'API';
+}
+
+// ─── Request Log ────────────────────────────────────────────
+
+let requestLog = [];
+
+function addRequestLog(entry) {
+  requestLog.unshift(entry);
+  if (requestLog.length > 100) requestLog.pop();
+  broadcastRequestLog();
+}
+
+function updateRequestLog(id, updates) {
+  const entry = requestLog.find((e) => e.id === id);
+  if (entry) Object.assign(entry, updates);
+  broadcastRequestLog();
+}
+
+function broadcastRequestLog() {
+  chrome.runtime.sendMessage({ type: 'REQUEST_LOG_UPDATE', log: requestLog }).catch(() => {});
+}
+
+// ─── Startup ────────────────────────────────────────────────
+
+let initializationPromise = null;
+
+chrome.runtime.onInstalled.addListener(() => {
+  void ensureInitialized();
+});
+chrome.runtime.onStartup.addListener(() => {
+  void ensureInitialized();
+});
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  await ensureInitialized();
+  if (alarm.name === 'reconnect') connectToAgent();
+  if (alarm.name === 'keepAlive') keepAlive();
+  if (alarm.name === 'token-refresh') {
+    // Passive maintenance must never create browser tabs. If the user has no
+    // Flow tab open, wait for an explicit action or an actual RPC to open one.
+    await captureTokenFromFlowTab({ createIfMissing: false });
+  }
+});
+
+function ensureInitialized() {
+  if (!initializationPromise) {
+    initializationPromise = initialize().catch((error) => {
+      initializationPromise = null;
+      console.error('[FlowAgent] Initialization failed', error);
+      throw error;
+    });
+  }
+  return initializationPromise;
+}
+
+async function initialize() {
+  const data = await chrome.storage.local.get(['flowKey', 'metrics', 'callbackSecret']);
+  if (data.flowKey) flowKey = data.flowKey;
+  if (data.metrics) Object.assign(metrics, data.metrics);
+  if (data.callbackSecret) callbackSecret = data.callbackSecret;
+  connectToAgent();
+  chrome.alarms.create('keepAlive', { periodInMinutes: 0.4 });
+}
+
+// MV3 workers can be suspended and restarted without onStartup firing.
+// Rehydrate the persisted Flow key on every worker start.
+void ensureInitialized();
+
+// ─── Token Capture ──────────────────────────────────────────
+
+chrome.webRequest.onBeforeSendHeaders.addListener(
+  (details) => {
+    if (!details?.requestHeaders?.length) return;
+    const authHeader = details.requestHeaders.find(
+      (h) => h.name?.toLowerCase() === 'authorization',
+    );
+    const value = authHeader?.value || '';
+    if (!value.startsWith('Bearer ya29.')) return;
+
+    const token = value.replace(/^Bearer\s+/i, '').trim();
+    if (!token) return;
+
+    // Always update — even if same token string, refresh the timestamp
+    flowKey = token;
+    metrics.tokenCapturedAt = Date.now();
+    chrome.storage.local.set({ flowKey, metrics });
+    console.log('[FlowAgent] Bearer token captured');
+
+    // Notify agent
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'token_captured', flowKey }));
+    }
+  },
+  { urls: ['https://aisandbox-pa.googleapis.com/*', 'https://labs.google/*'] },
+  ['requestHeaders', 'extraHeaders'],
+);
+
+let _openingFlowTab = false;
+
+async function captureTokenFromFlowTab({ createIfMissing = false } = {}) {
+  let tabs = await chrome.tabs.query({ url: flowUrls });
+  if (!tabs.length) {
+    if (!createIfMissing) {
+      console.log('[FlowAgent] No Flow tab found — passive refresh skipped');
+      return { skipped: 'NO_FLOW_TAB' };
+    }
+    if (_openingFlowTab) {
+      console.log('[FlowAgent] Flow tab already opening, skipping');
+      return;
+    }
+    _openingFlowTab = true;
+    try {
+      console.log('[FlowAgent] No Flow tab found — opening one for explicit refresh');
+      const opened = await chrome.tabs.create({ url: FLOW_TAB_URL, active: false });
+      await sleep(3000);
+      const target = opened?.id ? await chrome.tabs.get(opened.id).catch(() => null) : null;
+      if (!target) {
+        console.log('[FlowAgent] Flow tab not ready yet after open');
+        return;
+      }
+      await chrome.scripting.executeScript({
+        target: { tabId: target.id },
+        files: ['content.js'],
+      });
+      console.log('[FlowAgent] Token refresh triggered on newly opened Flow tab');
+    } catch (e) {
+      console.error('[FlowAgent] Token refresh failed after opening tab:', e);
+    } finally {
+      _openingFlowTab = false;
+    }
+    return;
+  }
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: tabs[0].id },
+      files: ['content.js'],
+    });
+    console.log('[FlowAgent] Token refresh triggered on Flow tab');
+  } catch (e) {
+    console.error('[FlowAgent] Token refresh failed:', e);
+  }
+}
+
+// ─── WebSocket to Agent ─────────────────────────────────────
+
+function connectToAgent() {
+  if (manualDisconnect) return;
+  if (ws?.readyState === WebSocket.CONNECTING) return;
+  if (ws?.readyState === WebSocket.OPEN) return;
+
+  try {
+    ws = new WebSocket(AGENT_WS_URL);
+  } catch (e) {
+    console.error('[FlowAgent] WS connect error:', e);
+    scheduleReconnect();
+    return;
+  }
+
+  ws.onopen = () => {
+    console.log('[FlowAgent] Connected to agent');
+    flowConnectionId = crypto.randomUUID();
+    chrome.alarms.clear('reconnect');
+    setState('idle');
+
+    // Token refresh alarm — 45 min gives buffer before ~60 min expiry
+    chrome.alarms.create('token-refresh', { periodInMinutes: 45 });
+
+    // Send current state + resend token if we have one
+    ws.send(JSON.stringify({
+      type: 'extension_ready',
+      flowConnectionId, targetBindingVersion: 1, projectMediaValidationVersion: 1,
+      flowKeyPresent: !!flowKey,
+      extensionVersion: chrome.runtime.getManifest().version,
+      flowUrlSupported: chrome.runtime.getManifest().host_permissions?.includes('https://flow.google.com/*') === true,
+      tokenAge: flowKey && metrics.tokenCapturedAt ? Date.now() - metrics.tokenCapturedAt : null,
+    }));
+    if (flowKey) {
+      ws.send(JSON.stringify({ type: 'token_captured', flowKey }));
+    }
+  };
+
+  ws.onmessage = async ({ data }) => {
+    try {
+      const msg = JSON.parse(data);
+
+      if (msg.method === 'list_flow_tabs') {
+        sendToAgent({ id: msg.id, tabs: await listFlowTabs() });
+      } else if (msg.method === 'batch_rpc') {
+        await handleBatchRpc(msg);
+      } else if (msg.method === 'api_request') {
+        await handleApiRequest(msg);
+      } else if (msg.method === 'trpc_request') {
+        await handleTrpcRequest(msg);
+      } else if (msg.method === 'solve_captcha') {
+        await handleSolveCaptcha(msg);
+      } else if (msg.method === 'get_status') {
+        sendToAgent({
+          id: msg.id,
+          result: {
+            state,
+            flowKeyPresent: !!flowKey,
+            manualDisconnect,
+            tokenAge: metrics.tokenCapturedAt ? Date.now() - metrics.tokenCapturedAt : null,
+            metrics,
+          },
+        });
+      } else if (msg.type === 'callback_secret') {
+        callbackSecret = msg.secret;
+        chrome.storage.local.set({ callbackSecret: msg.secret });
+        console.log('[FlowAgent] Received callback secret');
+      } else if (msg.type === 'pong') {
+        // keepalive response
+      }
+    } catch (e) {
+      console.error('[FlowAgent] Message error:', e);
+    }
+  };
+
+  ws.onclose = () => {
+    flowConnectionId = null;
+    setState('off');
+    chrome.alarms.clear('token-refresh');
+    if (!manualDisconnect) scheduleReconnect();
+  };
+
+  ws.onerror = (e) => {
+    console.error('[FlowAgent] WS error:', e);
+    metrics.lastError = 'WS_ERROR';
+    chrome.storage.local.set({ metrics });
+  };
+}
+
+function scheduleReconnect() {
+  chrome.alarms.create('reconnect', { delayInMinutes: 0.083 }); // ~5s
+}
+
+function keepAlive() {
+  if (ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'ping' }));
+  } else {
+    connectToAgent();
+  }
+}
+
+function sendToAgent(msg) {
+  // API responses (with msg.id) go via HTTP — immune to WS disconnect
+  if (msg.id) {
+    fetch(`${AGENT_HTTP_URL}/api/ext/callback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(msg),
+    }).catch(() => {
+      // HTTP failed — fallback to WS
+      if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+    });
+    return;
+  }
+  // Non-response messages (ping, status) or no secret yet — use WS
+  if (ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(msg));
+  }
+}
+
+// ─── reCAPTCHA Solving ──────────────────────────────────────
+
+async function requestCaptchaFromTab(tabId, requestId, pageAction) {
+  try {
+    return await chrome.tabs.sendMessage(tabId, {
+      type: 'GET_CAPTCHA',
+      requestId,
+      pageAction,
+    });
+  } catch (error) {
+    const msg = error?.message || '';
+    const shouldInject =
+      msg.includes('Receiving end does not exist') ||
+      msg.includes('Could not establish connection');
+    if (!shouldInject) throw error;
+
+    // Inject content script and retry
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['content.js'],
+    });
+    await sleep(200);
+    return await chrome.tabs.sendMessage(tabId, {
+      type: 'GET_CAPTCHA',
+      requestId,
+      pageAction,
+    });
+  }
+}
+
+/** Try to wake a discarded Flow tab so `sendMessage` can reach it.
+ *  Chrome auto-discards backgrounded tabs to save memory; the tab still shows
+ *  up in `chrome.tabs.query` but cross-context calls fail with "No current
+ *  window" / "No tab with id". A reload re-hydrates it. */
+async function reviveTabIfNeeded(tab) {
+  if (!tab?.discarded) return tab;
+  try {
+    await chrome.tabs.reload(tab.id);
+    await sleep(2500);
+    return await chrome.tabs.get(tab.id);
+  } catch {
+    return null;
+  }
+}
+
+function captchaFromTab(tabId, requestId, captchaAction) {
+  return Promise.race([
+    requestCaptchaFromTab(tabId, requestId, captchaAction),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('CAPTCHA_TIMEOUT')), 30000)),
+  ]);
+}
+
+async function solveCaptcha(requestId, captchaAction) {
+  let tabs = await chrome.tabs.query({ url: flowUrls });
+
+  // No Flow tab at all — spawn one and let it settle. Keep the exact tab id:
+  // a redirected or stale tab must not make us select some older candidate.
+  if (!tabs.length) {
+    let opened;
+    try {
+      opened = await chrome.tabs.create({ url: FLOW_TAB_URL, active: false });
+      await sleep(3000);
+    } catch (e) {
+      return { error: e.message || 'NO_FLOW_TAB' };
+    }
+    const target = opened?.id ? await chrome.tabs.get(opened.id).catch(() => null) : null;
+    if (!target) return { error: 'NO_FLOW_TAB' };
+    tabs = [target];
+  }
+
+  // Try each Flow tab in turn. A tab that answers "no grecaptcha" is a tab
+  // sitting on a page that never loaded it — another Flow tab may well be
+  // fine. Returning on the first one let one stale tab veto every generation.
+  const errors = [];
+  for (const candidate of tabs) {
+    const tab = await reviveTabIfNeeded(candidate);
+    if (!tab) continue;
+    try {
+      const resp = await captchaFromTab(tab.id, requestId, captchaAction);
+      if (!resp?.token) {
+        errors.push(resp?.error || 'NO_TOKEN');
+        continue;
+      }
+      return resp;
+    } catch (e) {
+      const msg = e?.message || '';
+      errors.push(msg);
+      // Tab evaporated mid-call (window closed, discarded again, navigated
+      // away). Move on to the next candidate rather than failing the job.
+      if (
+        msg.includes('No current window') ||
+        msg.includes('No tab with id') ||
+        msg.includes('Receiving end does not exist')
+      ) {
+        continue;
+      }
+      return { error: msg };
+    }
+  }
+
+  // Every candidate failed — last-ditch, spawn a fresh temporary tab and
+  // target THAT exact tab. Previously we re-queried all Flow tabs and picked
+  // fresh[0], which could select the same stale tab again while leaking the
+  // newly-created one on every retry.
+  let recoveryTab = null;
+  try {
+    recoveryTab = await chrome.tabs.create({ url: FLOW_TAB_URL, active: false });
+    await sleep(3000);
+    const target = await chrome.tabs.get(recoveryTab.id);
+    if (!target || target.discarded) return { error: 'NO_FLOW_TAB' };
+    return await captchaFromTab(target.id, requestId, captchaAction);
+  } catch (e) {
+    return { error: e?.message || errors[0] || 'NO_FLOW_TAB' };
+  } finally {
+    // A recovery tab is disposable: there were already Flow tabs available
+    // for the signed RPC. Do not let CAPTCHA retries accumulate root tabs.
+    if (recoveryTab?.id) {
+      try { await chrome.tabs.remove(recoveryTab.id); } catch { /* already gone */ }
+    }
+  }
+}
+
+async function handleSolveCaptcha(msg) {
+  const { id, params } = msg;
+  const result = await solveCaptcha(id, params?.captchaAction || 'VIDEO_GENERATION');
+
+  // Standalone captcha solve counts as captcha-consuming
+  metrics.requestCount++;
+  if (result?.token) {
+    metrics.successCount++;
+  } else {
+    metrics.failedCount++;
+    metrics.lastError = result?.error || 'NO_TOKEN';
+  }
+  chrome.storage.local.set({ metrics });
+
+  sendToAgent({ id, result });
+}
+
+// ─── Page-context RPC runner (the current path) ─────────────
+//
+// Flow's frontend signs its calls with cookies and a per-page `at` token, and
+// every generate carries a single-use reCAPTCHA. None of that can be replayed
+// from the service worker, so the request has to be issued by the Flow page
+// itself: mint a fresh captcha through the grecaptcha bridge, then run the
+// batchexecute POST in the page's MAIN world, where at / f.sid / bl live.
+
+const CAPTCHA_SLOT = '__CAPTCHA__';
+const MAX_RPC_TEXT = 32000000; // the project listing alone is past 17 MB
+
+// Read only the project slots defined by the current batch builders. Never
+// infer a project from arbitrary UUIDs (media/operation IDs also use UUIDs).
+function batchProjectId(rpcid, freq) {
+  const scoped = ['maseQ', 'ogiZ0b', 'eb1hJf', 'MZZa6b', 'YhhmEf', 'Zzl0ze'];
+  if (!scoped.includes(rpcid)) return null;
+  try {
+    const envelope = JSON.parse(freq);
+    if (envelope.length !== 1 || envelope[0].length !== 1 || envelope[0][0][0] !== rpcid) {
+      throw new Error();
+    }
+    const inner = JSON.parse(envelope[0][0][1]);
+    let ids;
+    if (rpcid === 'Zzl0ze') {
+      ids = [typeof inner[0] === 'string' ? inner[0].replace(/^projects\//, '') : null];
+      if (!inner[0]?.startsWith('projects/')) throw new Error();
+    } else if (rpcid === 'ogiZ0b') {
+      ids = [inner[3]?.[5], ...inner[1].map(item => item[7]?.[5])];
+    } else {
+      ids = [inner[rpcid === 'maseQ' ? 0 : 1]?.[5]];
+    }
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (ids.some(id => typeof id !== 'string' || !uuid.test(id))) throw new Error();
+    const normalized = ids.map(id => id.toLowerCase());
+    if (normalized.some(id => id !== normalized[0])) throw new Error();
+    return normalized[0];
+  } catch {
+    throw new Error('INVALID_BATCH_PROJECT_CONTEXT');
+  }
+}
+
+function flowTabContext(tabUrl) {
+  const url = new URL(tabUrl);
+  if (url.protocol !== 'https:' || !['flow.google.com', 'labs.google'].includes(url.hostname)) {
+    throw new Error('INVALID_FLOW_TAB_CONTEXT');
+  }
+  const account = url.hostname === 'flow.google.com' ? url.pathname.match(/^\/u\/(\d+)(?:\/|$)/) : null;
+  const project = url.pathname.match(/\/project\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/i);
+  return {
+    origin: url.origin,
+    sourcePath: url.pathname,
+    accountPath: account ? `/u/${account[1]}` : '',
+    projectId: project ? project[1].toLowerCase() : null,
+  };
+}
+
+function boundTabMatches(tab, target) {
+  if (!tab || tab.id !== target.tab_id || tab.pendingUrl) return false;
+  try {
+    const url = new URL(tab.url);
+    const context = flowTabContext(tab.url);
+    if (target.account_path === '') {
+      return validTarget(target) && tab.url === target.selected_url &&
+        context.projectId === target.project_id && context.accountPath === '';
+    }
+    return url.origin === 'https://flow.google.com' && !url.username && !url.password &&
+      /^\/u\/(0|[1-9][0-9]*)\/project\/[0-9a-f-]{36}(?:\/|$)/i.test(url.pathname) &&
+      context.projectId === target.project_id && context.accountPath === target.account_path;
+  } catch { return false; }
+}
+
+async function listFlowTabs() {
+  if (!flowConnectionId) return [];
+  const tabs = await chrome.tabs.query({ url: 'https://flow.google.com/*' });
+  return tabs.flatMap(tab => {
+    try {
+      const context = flowTabContext(tab.url);
+      const binding = { project_id: context.projectId, account_path: context.accountPath,
+        tab_id: tab.id, connection_id: flowConnectionId };
+      if (!context.accountPath && PHASED_LIVE_EXPLICIT_TAB) binding.selected_url = tab.url;
+      if (!validTarget(binding) || !boundTabMatches(tab, binding)) return [];
+      return [{ binding, name: tab.title || context.projectId, url: tab.url }];
+    } catch { return []; }
+  });
+}
+
+function validTarget(target) {
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  return target && uuid.test(target.project_id) && uuid.test(target.connection_id) &&
+    ((/^\/u\/(0|[1-9][0-9]*)$/.test(target.account_path) && target.selected_url === undefined) ||
+      (PHASED_LIVE_EXPLICIT_TAB && target.account_path === '' &&
+       target.selected_url === `https://flow.google.com/project/${target.project_id}`)) &&
+    Number.isSafeInteger(target.tab_id) && target.tab_id >= 0;
+}
+
+async function runBatchRpc(cmd) {
+  if (cmd.validationOnly && (cmd.validationOnly !== true || cmd.rpcid !== 'Zzl0ze' || cmd.captchaAction)) {
+    return { error: 'INVALID_RPC_VALIDATION' };
+  }
+  let requestedProject;
+  try {
+    requestedProject = batchProjectId(cmd.rpcid, cmd.freq);
+  } catch {
+    return { error: 'INVALID_BATCH_PROJECT_CONTEXT' };
+  }
+  const target = cmd.flowTarget;
+  if (target !== undefined && (!validTarget(target) || !flowConnectionId || target.connection_id !== flowConnectionId)) {
+    return { error: 'FLOW_TARGET_CONNECTION_MISMATCH' };
+  }
+  if (target && requestedProject && requestedProject !== target.project_id) {
+    return { error: 'FLOW_TARGET_PROJECT_MISMATCH' };
+  }
+  const tabs = target ? [await chrome.tabs.get(target.tab_id).catch(() => null)] : await chrome.tabs.query({ url: flowUrls });
+  if (target && !boundTabMatches(tabs[0], target)) return { error: 'FLOW_TARGET_TAB_MISMATCH' };
+  const candidates = requestedProject ? tabs.filter(tab => {
+    try { return flowTabContext(tab.url).projectId === requestedProject; }
+    catch { return false; }
+  }) : tabs;
+  let candidate = candidates.find(t => !t.discarded) || candidates[0];
+  // A project-scoped call must never open a root tab and guess an account.
+  if (!candidate && requestedProject) return { error: 'FLOW_PROJECT_CONTEXT_MISMATCH' };
+  if (!candidate) {
+    // No Flow tab — open one and give the app a moment to boot, otherwise
+    // WIZ_global_data is not on the page yet and `at` comes back empty. Keep
+    // the exact created tab id so redirects/stale tabs cannot hijack recovery.
+    let opened;
+    try {
+      opened = await chrome.tabs.create({ url: FLOW_TAB_URL, active: false });
+      await sleep(5000);
+      candidate = opened?.id ? await chrome.tabs.get(opened.id).catch(() => null) : null;
+    } catch (e) {
+      return { error: e?.message || 'NO_FLOW_TAB' };
+    }
+    if (!candidate) return { error: 'NO_FLOW_TAB' };
+  }
+  // Chrome discards backgrounded tabs; executeScript throws on a dead one.
+  const revived = await reviveTabIfNeeded(candidate);
+  if (!revived) return { error: 'FLOW_TAB_DISCARDED' };
+  // Re-read after revival/selection: navigation may have changed the project.
+  const tab = await chrome.tabs.get(revived.id).catch(() => null);
+  if (!tab) return { error: 'NO_FLOW_TAB' };
+  if (target && !boundTabMatches(tab, target)) return { error: 'FLOW_TARGET_TAB_MISMATCH' };
+  let context;
+  try { context = flowTabContext(tab.url); }
+  catch { return { error: 'INVALID_FLOW_TAB_CONTEXT' }; }
+  if (target?.account_path === '') context.selectedUrl = target.selected_url;
+  if (requestedProject && context.projectId !== requestedProject) {
+    return { error: 'FLOW_PROJECT_CONTEXT_MISMATCH' };
+  }
+
+  let freq = cmd.freq;
+  if (cmd.captchaAction) {
+    const solved = await captchaFromTab(tab.id, cmd.id, cmd.captchaAction);
+    if (!solved?.token) return { error: `CAPTCHA_FAILED: ${solved?.error || 'no token'}` };
+    freq = freq.split(CAPTCHA_SLOT).join(solved.token);
+  }
+
+  if (target && target.connection_id !== flowConnectionId) return { error: 'FLOW_TARGET_CONNECTION_MISMATCH' };
+  if (target && !boundTabMatches(await chrome.tabs.get(target.tab_id).catch(() => null), target)) {
+    return { error: 'FLOW_TARGET_TAB_MISMATCH' };
+  }
+  // tabs.get is asynchronous; the socket can change while Chrome answers it.
+  if (target && target.connection_id !== flowConnectionId) return { error: 'FLOW_TARGET_CONNECTION_MISMATCH' };
+  const [injected] = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    world: 'MAIN',
+    args: [cmd.rpcid, freq, MAX_RPC_TEXT, cmd.match || null, context, cmd.validationOnly === true],
+    func: async (rpcid, freqStr, maxText, match, context, validationOnly) => {
+      // Fail before fetch if the tab navigated while CAPTCHA was being minted.
+      if (location.origin !== context.origin || location.pathname !== context.sourcePath ||
+          (context.selectedUrl && location.href !== context.selectedUrl)) {
+        return { error: 'FLOW_PROJECT_CONTEXT_MISMATCH' };
+      }
+      const wiz = globalThis.WIZ_global_data || {};
+      const at = wiz.SNlM0e;
+      const sid = wiz.FdrFJe;
+      const bl = wiz.cfb2h;
+      if (!at) return { error: 'NO_AT_TOKEN' };
+      const reqid = Math.floor(Math.random() * 900000) + 100000;
+      const url =
+        `${context.accountPath}/_/AiSandboxAngularFrontend/data/batchexecute?rpcids=${encodeURIComponent(rpcid)}` +
+        `&source-path=${encodeURIComponent(context.sourcePath)}` +
+        `&f.sid=${encodeURIComponent(sid || '')}&bl=${encodeURIComponent(bl || '')}` +
+        `&hl=en-AU&_reqid=${reqid}&rt=c`;
+      const resp = await fetch(url, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          'x-same-domain': '1',
+        },
+        body: new URLSearchParams({ 'f.req': freqStr, at }),
+      });
+      const text = await resp.text();
+      function validateListing() {
+        const summary = { google_http_status: resp.status, rpc_id: 'Zzl0ze', outcome: 'unknown', reason: 'invalid_response' };
+        const finish = (outcome, reason) => ({ validation: { ...summary, outcome, reason } });
+        if (resp.status !== 200) return finish('error', 'http_error');
+        try {
+          const body = text.startsWith(")]}'") ? text.slice(text.indexOf('\n') + 1) : text;
+          const entries = [];
+          let index = 0;
+          // Scan complete chunks, not nested arrays inside a truncated chunk.
+          while (index < body.length) {
+            const start = body.indexOf('[', index);
+            if (start === -1) {
+              if (body.slice(index).trim()) return finish('unknown', 'invalid_response');
+              break;
+            }
+            if (!/^[\s\d]*$/.test(body.slice(index, start))) return finish('unknown', 'invalid_response');
+            let depth = 0, quoted = false, escaped = false, end = start;
+            for (; end < body.length; end++) {
+              const char = body[end];
+              if (quoted) {
+                if (escaped) escaped = false;
+                else if (char === '\\') escaped = true;
+                else if (char === '"') quoted = false;
+              } else if (char === '"') quoted = true;
+              else if (char === '[' || char === '{') depth++;
+              else if (char === ']' || char === '}') {
+                if (--depth === 0) break;
+              }
+            }
+            if (end === body.length) return finish('unknown', 'invalid_response');
+            const chunk = JSON.parse(body.slice(start, end + 1));
+            for (const entry of chunk) {
+              if (Array.isArray(entry) && entry[0] === 'wrb.fr' && entry[1] === 'Zzl0ze') entries.push(entry);
+            }
+            index = end + 1;
+          }
+          if (!entries.length) return finish('unknown', 'rpc_not_found');
+          if (entries.length !== 1) return finish('unknown', 'ambiguous_rpc');
+          const entry = entries[0];
+          if (entry.length < 3) return finish('unknown', 'invalid_payload');
+          if (entry[2] === null || entry[5] != null) return finish('error', 'rpc_error');
+          const payload = typeof entry[2] === 'string' ? JSON.parse(entry[2]) : entry[2];
+          if (payload && !Array.isArray(payload) && typeof payload === 'object' && payload.error) {
+            return finish('error', 'rpc_payload_error');
+          }
+          if (!Array.isArray(payload)) return finish('unknown', 'invalid_payload');
+          return finish('success', 'validated');
+        } catch {
+          return finish('unknown', 'invalid_response');
+        }
+      }
+      if (validationOnly) return validateListing();
+      // The project listing is tens of megabytes and all we ever want from it
+      // is one entry. Cutting it down here keeps that payload inside the tab
+      // instead of pushing it through the bridge on every poll.
+      if (match) {
+        const found = text.indexOf(match);   // not `at` — that is the CSRF token above
+        return {
+          status: resp.status,
+          matched: found !== -1,
+          text: found === -1 ? '' : text.slice(found, found + 800),
+          listingVerified: found === -1 && rpcid === 'Zzl0ze' &&
+            validateListing().validation.outcome === 'success',
+        };
+      }
+      return { status: resp.status, text: text.slice(0, maxText) };
+    },
+  });
+
+  return injected?.result || { error: 'NO_INJECTION_RESULT' };
+}
+
+async function handleBatchRpc(msg) {
+  const { id, params } = msg;
+  const { rpcid, freq, captchaAction, match, flowTarget, validationOnly } = params || {};
+  if (validationOnly) {
+    let validation = { google_http_status: null, rpc_id: 'Zzl0ze', outcome: 'unknown', reason: 'invalid_request' };
+    if (validationOnly === true && rpcid === 'Zzl0ze' && freq && !captchaAction) {
+      setState('running');
+      try {
+        const out = await runBatchRpc({ id, rpcid, freq, match, flowTarget, validationOnly });
+        validation = out.validation || { ...validation, reason: 'transport_error' };
+      } catch {
+        validation.reason = 'transport_error';
+      } finally {
+        setState('idle');
+      }
+    }
+    sendToAgent({ id, validation });
+    return;
+  }
+  if (!rpcid || !freq) {
+    sendToAgent({ id, status: 400, error: 'INVALID_BATCH_RPC' });
+    return;
+  }
+
+  setState('running');
+  const hasCaptcha = !!captchaAction;
+  if (hasCaptcha) metrics.requestCount++;
+  // Polls and listing lookups run constantly; only the generates are worth
+  // a row in the log the popup shows.
+  const visible = hasCaptcha;
+  if (visible) {
+    addRequestLog({
+      id, type: `RPC:${rpcid}`, time: new Date().toISOString(),
+      status: 'processing', error: null, outputUrl: null, url: rpcid,
+      payloadSummary: freq.slice(0, 200),
+    });
+  }
+
+  try {
+    const out = await runBatchRpc({ id, rpcid, freq, captchaAction, match, flowTarget });
+    if (out.error) {
+      if (hasCaptcha) { metrics.failedCount++; metrics.lastError = out.error; }
+      if (visible) updateRequestLog(id, { status: 'failed', error: out.error });
+      sendToAgent({ id, status: 502, error: out.error });
+    } else {
+      if (hasCaptcha) { metrics.successCount++; metrics.lastError = null; }
+      if (visible) {
+        updateRequestLog(id, {
+          status: 'success', httpStatus: out.status,
+          responseSummary: (out.text || '').slice(0, 300),
+        });
+      }
+      sendToAgent({ id, status: out.status, data: out.text,
+        matched: out.matched, listingVerified: out.listingVerified });
+    }
+  } catch (e) {
+    const err = e?.message || 'BATCH_RPC_FAILED';
+    if (hasCaptcha) { metrics.failedCount++; metrics.lastError = err; }
+    if (visible) updateRequestLog(id, { status: 'failed', error: err });
+    sendToAgent({ id, status: 500, error: err });
+  }
+
+  chrome.storage.local.set({ metrics });
+  setState('idle');
+}
+
+// ─── API Request Proxy ──────────────────────────────────────
+
+async function handleTrpcRequest(msg) {
+  const { id, params } = msg;
+  const { url, method = 'POST', headers = {}, body, responseMode = 'json' } = params;
+
+  if (!url || !url.startsWith('https://labs.google/')) {
+    sendToAgent({ id, error: 'INVALID_TRPC_URL' });
+    return;
+  }
+
+  setState('running');
+  // TRPC calls don't consume captcha — don't count in metrics
+
+  const logId = id;
+  const logType = url.includes('createProject') ? 'CREATE_PROJECT' : 'TRPC';
+  // TRPC calls are silent — don't show in request log
+
+  const fetchHeaders = { 'Content-Type': 'application/json', ...headers };
+  if (flowKey) {
+    fetchHeaders['authorization'] = `Bearer ${flowKey}`;
+  }
+
+  try {
+    const resp = await fetch(url, {
+      method,
+      headers: fetchHeaders,
+      body: body ? JSON.stringify(body) : undefined,
+      credentials: 'include',
+    });
+    let data;
+    if (responseMode === 'url') {
+      // fetch() has already followed the authenticated Flow redirect. Return
+      // only the final signed URL and cancel the body so large videos are not
+      // buffered in the extension or copied through the WebSocket bridge.
+      data = {
+        url: resp.url,
+        contentType: resp.headers.get('content-type'),
+      };
+      await resp.body?.cancel();
+    } else {
+      data = await resp.json();
+    }
+    chrome.storage.local.set({ metrics });
+    updateRequestLog(logId, { status: 'success' });
+    sendToAgent({ id, status: resp.status, data });
+  } catch (e) {
+    console.error('[FlowAgent] tRPC request failed:', e);
+    chrome.storage.local.set({ metrics });
+    updateRequestLog(logId, { status: 'failed', error: e.message || 'TRPC_FETCH_FAILED' });
+    sendToAgent({ id, error: e.message || 'TRPC_FETCH_FAILED' });
+  } finally {
+    setState('idle');
+  }
+}
+
+// Legacy REST proxy against aisandbox-pa. Reachable only with USE_BATCH_RPC=0
+// on a profile that still holds a `Bearer ya29.…`; Flow stopped minting those.
+async function handleApiRequest(msg) {
+  const { id, params } = msg;
+  const { url, method, headers, body, captchaAction } = params;
+
+  if (!url) {
+    sendToAgent({ id, error: 'MISSING_URL' });
+    return;
+  }
+
+  if (!url.startsWith('https://aisandbox-pa.googleapis.com/')) {
+    sendToAgent({ id, error: 'INVALID_URL' });
+    return;
+  }
+
+  setState('running');
+  const hasCaptcha = !!captchaAction;
+  if (hasCaptcha) metrics.requestCount++;
+
+  const logId = id;
+  const logType = _classifyApiUrl(url);
+  if (_VISIBLE_TYPES.has(logType)) {
+    const payloadSummary = body ? JSON.stringify(body).slice(0, 200) : null;
+    addRequestLog({ id: logId, type: logType, time: new Date().toISOString(), status: 'processing', error: null, outputUrl: null, url, payloadSummary });
+  }
+
+  try {
+    // Step 1: Solve captcha if needed
+    let captchaToken = null;
+    if (captchaAction) {
+      const captchaResult = await solveCaptcha(id, captchaAction);
+      captchaToken = captchaResult?.token || null;
+      if (!captchaToken) {
+        // Cannot proceed without captcha — API will 403
+        const err = captchaResult?.error || 'CAPTCHA_FAILED';
+        console.error(`[FlowAgent] Captcha failed for ${captchaAction}: ${err}`);
+        sendToAgent({ id, status: 403, error: `CAPTCHA_FAILED: ${err}` });
+        if (hasCaptcha) { metrics.failedCount++; metrics.lastError = `CAPTCHA_FAILED: ${err}`; }
+        chrome.storage.local.set({ metrics });
+        updateRequestLog(logId, { status: 'failed', error: `CAPTCHA_FAILED: ${err}` });
+        setState('idle');
+        return;
+      }
+    }
+
+    // Step 2: Inject captcha token into body
+    let finalBody = body;
+    if (captchaToken && finalBody) {
+      finalBody = JSON.parse(JSON.stringify(finalBody)); // deep clone
+      if (finalBody.clientContext?.recaptchaContext) {
+        finalBody.clientContext.recaptchaContext.token = captchaToken;
+      }
+      if (finalBody.requests && Array.isArray(finalBody.requests)) {
+        for (const req of finalBody.requests) {
+          if (req.clientContext?.recaptchaContext) {
+            req.clientContext.recaptchaContext.token = captchaToken;
+          }
+        }
+      }
+    }
+
+    // Step 3: Use flowKey for auth
+    const activeFlowKey = flowKey;
+    if (!activeFlowKey) {
+      sendToAgent({ id, status: 503, error: 'NO_FLOW_KEY' });
+      if (hasCaptcha) { metrics.failedCount++; metrics.lastError = 'NO_FLOW_KEY'; }
+      chrome.storage.local.set({ metrics });
+      updateRequestLog(logId, { status: 'failed', error: 'NO_FLOW_KEY' });
+      setState('idle');
+      return;
+    }
+
+    const fetchHeaders = { ...(headers || {}) };
+    fetchHeaders['authorization'] = `Bearer ${activeFlowKey}`;
+
+    // Step 4: Make the API call from browser context
+    const response = await fetch(url, {
+      method: method || 'POST',
+      headers: fetchHeaders,
+      credentials: 'include',
+      body: method === 'GET' ? undefined : JSON.stringify(finalBody),
+    });
+
+    let responseData;
+    const responseText = await response.text();
+    try {
+      responseData = JSON.parse(responseText);
+    } catch {
+      responseData = responseText;
+    }
+
+    sendToAgent({
+      id,
+      status: response.status,
+      data: responseData,
+    });
+
+    const responseSummary = responseText ? responseText.slice(0, 300) : null;
+    if (response.ok) {
+      if (hasCaptcha) { metrics.successCount++; metrics.lastError = null; }
+      updateRequestLog(logId, { status: 'success', httpStatus: response.status, responseSummary });
+    } else {
+      if (hasCaptcha) { metrics.failedCount++; metrics.lastError = `API_${response.status}`; }
+      updateRequestLog(logId, { status: 'failed', error: `API_${response.status}`, httpStatus: response.status, responseSummary });
+    }
+  } catch (e) {
+    sendToAgent({
+      id,
+      status: 500,
+      error: e.message || 'API_REQUEST_FAILED',
+    });
+    if (hasCaptcha) { metrics.failedCount++; metrics.lastError = e.message; }
+    updateRequestLog(logId, { status: 'failed', error: e.message || 'API_REQUEST_FAILED' });
+  }
+
+  chrome.storage.local.set({ metrics });
+  setState('idle');
+}
+
+// ─── State & Popup ──────────────────────────────────────────
+
+function setState(newState) {
+  state = newState;
+  const badges = { idle: '●', running: '▶', off: '○' };
+  const colors = { idle: '#22c55e', running: '#f59e0b', off: '#6b7280' };
+  chrome.action.setBadgeText({ text: badges[state] || '' });
+  chrome.action.setBadgeBackgroundColor({ color: colors[state] || '#000' });
+  broadcastStatus();
+}
+
+function broadcastStatus() {
+  chrome.runtime.sendMessage({ type: 'STATUS_PUSH' }).catch(() => {});
+}
+
+chrome.runtime.onMessage.addListener((msg, _, reply) => {
+  if (msg.type === 'STATUS') {
+    reply({
+      connected: ws?.readyState === WebSocket.OPEN,
+      agentConnected: ws?.readyState === WebSocket.OPEN,
+      flowKeyPresent: !!flowKey,
+      manualDisconnect,
+      tokenAge: metrics.tokenCapturedAt ? Date.now() - metrics.tokenCapturedAt : null,
+      metrics: {
+        requestCount: metrics.requestCount,
+        successCount: metrics.successCount,
+        failedCount: metrics.failedCount,
+        lastError: metrics.lastError,
+      },
+      state,
+    });
+  }
+
+  if (msg.type === 'DISCONNECT') {
+    manualDisconnect = true;
+    if (ws) ws.close();
+    reply({ ok: true });
+    return true;
+  }
+
+  if (msg.type === 'RECONNECT') {
+    manualDisconnect = false;
+    connectToAgent();
+    reply({ ok: true });
+    return true;
+  }
+
+  if (msg.type === 'REQUEST_LOG') {
+    reply({ log: requestLog });
+    return true;
+  }
+
+  if (msg.type === 'OPEN_FLOW_TAB') {
+    chrome.tabs.query({ url: flowUrls }).then((tabs) => {
+      if (tabs.length) {
+        chrome.tabs.update(tabs[0].id, { active: true });
+        reply({ ok: true, tabId: tabs[0].id });
+      } else {
+        chrome.tabs.create({ url: FLOW_TAB_URL })
+          .then((tab) => reply({ ok: true, tabId: tab.id }))
+          .catch((e) => reply({ error: e.message }));
+      }
+    }).catch((e) => reply({ error: e.message }));
+    return true;
+  }
+
+  if (msg.type === 'REFRESH_TOKEN') {
+    captureTokenFromFlowTab({ createIfMissing: true })
+      .then(() => reply({ ok: true }))
+      .catch((e) => reply({ error: e.message }));
+    return true;
+  }
+
+  if (msg.type === 'TEST_CAPTCHA') {
+    solveCaptcha(`test-${Date.now()}`, msg.pageAction || 'IMAGE_GENERATION')
+      .then((r) => reply(r))
+      .catch((e) => reply({ error: e.message }));
+    return true;
+  }
+
+  if (msg.type === 'TRPC_MEDIA_URLS') {
+    handleTrpcMediaUrls(msg.trpcUrl, msg.body);
+    reply({ ok: true });
+    return true;
+  }
+
+  return true;
+});
+
+// ─── TRPC Media URL Extractor ──────────────────────────────
+
+function handleTrpcMediaUrls(trpcUrl, bodyText) {
+  try {
+    // Extract all fresh GCS signed URLs
+    const urlRegex = /https:\/\/storage\.googleapis\.com\/ai-sandbox-videofx\/(?:image|video)\/[0-9a-f-]{36}\?[^"'\s]+/g;
+    const matches = bodyText.match(urlRegex) || [];
+    if (!matches.length) return;
+
+    // Deduplicate and parse
+    const urlMap = {};
+    for (const rawUrl of matches) {
+      // Unescape JSON-escaped URLs
+      const url = rawUrl.replace(/\\u0026/g, '&').replace(/\\/g, '');
+      const mediaMatch = url.match(/\/(image|video)\/([0-9a-f-]{36})\?/);
+      if (mediaMatch) {
+        const [, mediaType, mediaId] = mediaMatch;
+        // Keep last occurrence (freshest)
+        urlMap[mediaId] = { mediaType, url, mediaId };
+      }
+    }
+
+    const entries = Object.values(urlMap);
+    if (!entries.length) return;
+
+    console.log(`[FlowAgent] Captured ${entries.length} fresh media URLs from TRPC`);
+    // URL refresh is silent — don't show in request log
+
+    // Forward to agent for DB update
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({
+        type: 'media_urls_refresh',
+        urls: entries,
+      }));
+    }
+  } catch (e) {
+    console.error('[FlowAgent] Failed to extract TRPC media URLs:', e);
+  }
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+// ─── Human-like Telemetry ──────────────────────────────────
+// Periodically send tracking events to Google's analytics endpoints
+// to mimic normal browser behavior.
+
+const _UA = navigator.userAgent;
+let _telemetrySessionId = `;${Date.now()}`;
+
+function _rand(min, max) { return Math.floor(Math.random() * (max - min + 1)) + min; }
+
+function _buildBatchLogPayload() {
+  const events = [];
+  const types = ['FLOW_IMAGE_LATENCY', 'FLOW_VIDEO_LATENCY'];
+  const count = _rand(1, 3);
+  for (let i = 0; i < count; i++) {
+    events.push({
+      event: types[_rand(0, types.length - 1)],
+      eventProperties: [
+        { key: 'CURRENT_TIME_MS', doubleValue: Date.now() },
+        { key: 'DURATION_MS', doubleValue: _rand(150, 800) },
+        { key: 'USER_AGENT', stringValue: _UA },
+        { key: 'IS_DESKTOP', booleanValue: true },
+      ],
+      eventMetadata: { sessionId: _telemetrySessionId },
+      eventTime: new Date().toISOString(),
+    });
+  }
+  return { appEvents: events };
+}
+
+function _buildFrontendEventsPayload() {
+  const eventTypes = [
+    'FLOW_IMAGE_LATENCY', 'FLOW_VIDEO_LATENCY', 'GRID_SCROLL_DEPTH',
+    'FLOW_PROJECT_OPEN', 'FLOW_SCENE_VIEW',
+  ];
+  const count = _rand(1, 4);
+  const events = [];
+  for (let i = 0; i < count; i++) {
+    const et = eventTypes[_rand(0, eventTypes.length - 1)];
+    const params = {
+      USER_AGENT: { '@type': 'type.googleapis.com/google.protobuf.StringValue', value: _UA },
+      IS_DESKTOP: { '@type': 'type.googleapis.com/google.protobuf.StringValue', value: 'true' },
+    };
+    if (et.includes('LATENCY')) {
+      params.CURRENT_TIME_MS = { '@type': 'type.googleapis.com/google.protobuf.StringValue', value: String(Date.now()) };
+      params.DURATION_MS = { '@type': 'type.googleapis.com/google.protobuf.StringValue', value: String(_rand(100, 600)) };
+    }
+    if (et === 'GRID_SCROLL_DEPTH') {
+      params.MEDIA_GENERATION_PAYGATE_TIER = { '@type': 'type.googleapis.com/google.protobuf.StringValue', value: 'PAYGATE_TIER_TWO' };
+    }
+    events.push({
+      eventType: et,
+      metadata: {
+        sessionId: _telemetrySessionId,
+        createTime: new Date().toISOString(),
+        additionalParams: params,
+      },
+    });
+  }
+  return { events };
+}
+
+async function sendTelemetry() {
+  // Legacy-path camouflage: these endpoints want the bearer Flow no longer
+  // mints, so on the batch path there is no flowKey and this is a no-op.
+  if (!flowKey || state === 'off') return;
+
+  const headers = {
+    'Content-Type': 'text/plain;charset=UTF-8',
+    'authorization': `Bearer ${flowKey}`,
+  };
+
+  // Telemetry is silent — don't show in request log
+  try {
+    if (Math.random() < 0.5) {
+      await fetch(`https://aisandbox-pa.googleapis.com/v1:batchLog`, {
+        method: 'POST', headers, credentials: 'include',
+        body: JSON.stringify(_buildBatchLogPayload()),
+      });
+    } else {
+      await fetch(`https://aisandbox-pa.googleapis.com/v1/flow:batchLogFrontendEvents`, {
+        method: 'POST', headers, credentials: 'include',
+        body: JSON.stringify(_buildFrontendEventsPayload()),
+      });
+    }
+  } catch {}
+}
+
+// Send telemetry at random intervals (45-120s) to look organic
+function scheduleTelemetry() {
+  const delay = _rand(45, 120) * 1000;
+  setTimeout(async () => {
+    await sendTelemetry();
+    scheduleTelemetry(); // reschedule with new random interval
+  }, delay);
+}
+
+// Refresh session ID every ~30min like a real user
+setInterval(() => { _telemetrySessionId = `;${Date.now()}`; }, _rand(25, 35) * 60 * 1000);
+
+scheduleTelemetry();
+
+console.log('[FlowAgent] Extension loaded');
