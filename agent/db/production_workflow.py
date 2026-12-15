@@ -1134,6 +1134,7 @@ async def generation_failure(rid, result):
                 return
         definitive = any(word in message for word in (
             'operation failed', 'failed immediately', 'permission denied', 'does not have permission',
+            'public_error_model_access_denied',
             'invalid argument', 'unsupported_on_batch_api', 'no_flow_project', 'scene not found', 'waiting for reference images'))
         if UNUSUAL_ACTIVITY.lower() in message and not req['request_id']:
             # Google rejected the submit itself, so the outcome is known: fail this

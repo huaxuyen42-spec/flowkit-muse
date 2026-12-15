@@ -100,6 +100,7 @@ async def test_unusual_activity_image_rejection_is_final_and_never_resubmitted(f
 
 async def test_end_to_end_raw_body_through_the_real_flow_client(client, database, wire, monkeypatch):
     """Shape B (code only in a later raw chunk) all the way to the job error."""
+    monkeypatch.setenv("FLOW_IMAGE_ASYNC_RPC", "0")
     monkeypatch.setattr(crud, "_db_lock", schema._db_lock)
     wire._extensions[object()] = {}
     wire.responses[fb.RPC_GEN_IMAGE] = _raw(

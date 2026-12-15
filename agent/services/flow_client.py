@@ -507,7 +507,7 @@ class FlowClient:
                     "params": params,
                 })
                 image_write = (method == 'api_request' or (method == 'batch_rpc'
-                               and params.get('rpcid') in (fb.RPC_GEN_IMAGE, fb.RPC_UPLOAD_IMAGE)))
+                               and params.get('rpcid') in (fb.RPC_GEN_IMAGE, fb.RPC_GEN_IMAGE_ASYNC, fb.RPC_UPLOAD_IMAGE)))
                 async with image_send_gate(check=image_write) as allowed:
                     if not allowed:
                         return {"error": IMAGE_PAUSED}
@@ -787,22 +787,30 @@ class FlowClient:
                 prompt, project_id, aspect_ratio, user_paygate_tier, character_media_ids)
 
         raw = ""
+        result = {}
+        stage = "request"
+        use_async = os.environ.get("FLOW_IMAGE_ASYNC_RPC", "1").strip().lower() not in ("0", "false", "no", "off")
         try:
             pid = self._batch_project_id(project_id)
+            model = self._batch_image_model(image_model)
+            refs = list(character_media_ids or []) or None
+            if use_async:
+                return await self._generate_images_async(prompt, pid, aspect_ratio, model, refs)
             freq = fb.image_request(
                 prompt, pid, count=1, aspect=aspect_ratio,
-                model=self._batch_image_model(image_model),
-                ref_media_ids=list(character_media_ids or []) or None,
+                model=model, ref_media_ids=refs,
             )
             # Same as _batch_payload, but keeps the raw body: Google can answer
             # HTTP 200 with the rejection reason only there, and envelope
             # parsing drops it.
+            stage = "transport"
             result = await self.batch_rpc(fb.RPC_GEN_IMAGE, freq, fb.CAPTCHA_IMAGE)
             if result.get("error") == IMAGE_PAUSED:
                 return result
             if result.get("error"):
                 raise fb.FlowBatchError(f"{fb.RPC_GEN_IMAGE}: {result['error']}")
             raw = result.get("data") or ""
+            stage = "envelope"
             try:
                 payload = fb.first_payload(raw, fb.RPC_GEN_IMAGE)
             except (fb.FlowBatchError, fb.RpcError) as e:
@@ -811,14 +819,110 @@ class FlowClient:
                     raise fb.FlowBatchError(f"{code}: {e}") from e
                 raise
         except Exception as e:
+            _log_image_response(stage, result, raw)
             return _batch_error(e)
 
         images = fb.read_images(payload)
         if not images:
+            _log_image_response("no_image", result, raw)
             code = _public_error_code(raw)
             return {"status": 502, "error": f"{code}: Image generation returned no media url"
                     if code else "Image generation returned no media url"}
-        return {"status": 200, "data": {"media": [_as_media_record(i) for i in images]}}
+        resolved: list[fb.GeneratedImage] = []
+        for img in images:
+            if fb.MEDIA_HOST + "/image/" not in img.url:
+                try:
+                    urls = await self._batch_media_urls(img.media_id)
+                    if urls.image:
+                        img = fb.GeneratedImage(media_id=img.media_id, url=urls.image)
+                except Exception as exc:
+                    logger.warning("Failed to resolve signed image URL via %s for %s: %s",
+                                   fb.RPC_MEDIA, img.media_id[:12], type(exc).__name__)
+            resolved.append(img)
+        return {"status": 200, "data": {"media": [_as_media_record(i) for i in resolved]}}
+
+    async def _generate_images_async(self, prompt: str, project_id: str,
+                                     aspect_ratio: str, model: str,
+                                     ref_media_ids: list[str] | None) -> dict:
+        """Submit image generation via `Z9cAtf`, poll via `iFxMud`, resolve CDN URL via `as29s`."""
+        raw = ""
+        result = {}
+        stage = "request"
+        try:
+            freq = fb.image_async_request(
+                prompt, project_id, count=1, aspect=aspect_ratio,
+                model=model, ref_media_ids=ref_media_ids,
+            )
+            stage = "transport"
+            result = await self.batch_rpc(fb.RPC_GEN_IMAGE_ASYNC, freq, fb.CAPTCHA_IMAGE)
+            if result.get("error") == IMAGE_PAUSED:
+                return result
+            if result.get("error"):
+                raise fb.FlowBatchError(f"{fb.RPC_GEN_IMAGE_ASYNC}: {result['error']}")
+            raw = result.get("data") or ""
+            stage = "envelope"
+            try:
+                payload = fb.first_payload(raw, fb.RPC_GEN_IMAGE_ASYNC)
+            except (fb.FlowBatchError, fb.RpcError) as e:
+                code = _public_error_code(raw)
+                if code:
+                    raise fb.FlowBatchError(f"{code}: {e}") from e
+                raise
+            media_ids = fb.read_image_async_submit(payload)
+            if not media_ids:
+                _log_image_response("no_image", result, raw)
+                code = _public_error_code(raw)
+                return {"status": 502, "error": f"{code}: Image generation returned no media id"
+                        if code else "Image generation returned no media id"}
+        except Exception as e:
+            _log_image_response(stage, result, raw)
+            return _batch_error(e)
+
+        # Poll `iFxMud` until every submitted media_id finishes or fails.
+        poll_timeout = float(os.environ.get("FLOW_IMAGE_POLL_TIMEOUT", "180"))
+        poll_interval = float(os.environ.get("FLOW_IMAGE_POLL_INTERVAL", "4"))
+        deadline = time.monotonic() + poll_timeout
+        completed: dict[str, fb.GeneratedImage] = {}
+        pending_ids = list(media_ids)
+
+        while pending_ids and time.monotonic() < deadline:
+            if poll_interval > 0:
+                await asyncio.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+            poll_freq = fb.poll_image_request(pending_ids)
+            poll_res = await self.batch_rpc(fb.RPC_POLL_IMAGE, poll_freq, timeout=60)
+            if poll_res.get("error"):
+                logger.warning("Image poll %s error (will retry until timeout): %s",
+                               fb.RPC_POLL_IMAGE, poll_res.get("error"))
+                continue
+            poll_raw = poll_res.get("data") or ""
+            try:
+                poll_payload = fb.first_payload(poll_raw, fb.RPC_POLL_IMAGE)
+            except (fb.FlowBatchError, fb.RpcError) as e:
+                logger.warning("Image poll %s parse/rpc error: %s", fb.RPC_POLL_IMAGE, e)
+                continue
+            for entry in fb.read_image_poll(poll_payload):
+                mid = entry["media_id"]
+                if entry["failed"]:
+                    err = entry.get("error") or _public_error_code(poll_raw) or "Image generation failed"
+                    return {"status": 502, "error": f"operation failed: {err}"}
+                if entry["done"] and mid in pending_ids:
+                    url = entry.get("url") or ""
+                    if fb.MEDIA_HOST + "/image/" not in url:
+                        try:
+                            urls = await self._batch_media_urls(mid)
+                            if urls.image:
+                                url = urls.image
+                        except Exception as exc:
+                            logger.warning("Failed to resolve signed image URL via %s for %s: %s",
+                                           fb.RPC_MEDIA, mid[:12], type(exc).__name__)
+                    if url:
+                        completed[mid] = fb.GeneratedImage(media_id=mid, url=url)
+                        pending_ids.remove(mid)
+
+        if not completed:
+            return {"status": 502, "error": f"Image polling timeout after {int(poll_timeout)}s"}
+        ordered = [completed[mid] for mid in media_ids if mid in completed]
+        return {"status": 200, "data": {"media": [_as_media_record(i) for i in ordered]}}
 
     async def edit_image(self, prompt: str, source_media_id: str,
                           project_id: str,
@@ -1614,6 +1718,21 @@ def _batch_error(exc: Exception) -> dict:
     if isinstance(exc, fb.FlowBatchError) and str(exc).partition(': ')[2] == VIDEO_RETRY_WAIT:
         return {"error": VIDEO_RETRY_WAIT}
     return {"status": 502, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _log_image_response(stage: str, result: dict, raw: str) -> None:
+    # Correlate with ext/callback without logging Flow payloads or signed URLs.
+    if not isinstance(result, dict):
+        result = {}
+    response_id = result.get("id")
+    status = result.get("status")
+    logger.warning(
+        "Flow image result missing: stage=%s callback=%s status=%s response_chars=%d",
+        stage,
+        response_id[:8] if isinstance(response_id, str) and FlowClient._UUID_RE.fullmatch(response_id) else "none",
+        status if type(status) is int and 100 <= status <= 599 else None,
+        len(raw) if isinstance(raw, str) else 0,
+    )
 
 
 def _as_media_record(image: "fb.GeneratedImage") -> dict:

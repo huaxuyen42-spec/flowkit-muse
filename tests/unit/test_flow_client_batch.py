@@ -35,6 +35,7 @@ def client(monkeypatch):
     monkeypatch.setattr(module, "USE_BATCH_RPC", True)
     monkeypatch.setattr(module, "FLOW_PROJECT_ID", PROJECT)
     monkeypatch.setattr(module, "FLOW_ALLOW_DEGRADED", False)
+    monkeypatch.setenv("FLOW_IMAGE_ASYNC_RPC", "0")
 
     c = FlowClient()
     c.responses = {}
@@ -87,6 +88,94 @@ class TestGenerateImages:
         client.responses[fb.RPC_GEN_IMAGE] = {"error": "CAPTCHA_FAILED: NO_FLOW_TAB"}
         result = await client.generate_images("a cat", PROJECT)
         assert _is_error(result) and "NO_FLOW_TAB" in result["error"]
+
+    async def test_asb_image_record_resolves_downloadable_cdn_url_via_as29s(self, client):
+        asb_url = "https://lh3.googleusercontent.com/asb/AEOJRH_sample_token"
+        record = [MEDIA, PROJECT, OPERATION, None, None, [None, None, None, None, None, None, None, None, [3], 1, asb_url], [[asb_url]]]
+        client.responses[fb.RPC_GEN_IMAGE] = {"data": envelope(fb.RPC_GEN_IMAGE, [[record]])}
+        client.responses[fb.RPC_MEDIA] = {"data": envelope(fb.RPC_MEDIA, [MEDIA, PROJECT, OPERATION, None, None, [IMAGE_URL]])}
+
+        result = await client.generate_images("a duck", PROJECT)
+
+        assert not _is_error(result)
+        assert _extract_media_id(result, "GENERATE_IMAGE") == MEDIA
+        assert _extract_output_url(result, "GENERATE_IMAGE") == IMAGE_URL
+        assert [c["rpcid"] for c in client.calls] == [fb.RPC_GEN_IMAGE, fb.RPC_MEDIA]
+
+    async def test_asb_image_keeps_media_id_when_as29s_temporarily_fails(self, client):
+        asb_url = "https://lh3.googleusercontent.com/asb/AEOJRH_sample_token"
+        record = [MEDIA, PROJECT, OPERATION, None, None, [None, None, None, None, None, None, None, None, [3], 1, asb_url]]
+        client.responses[fb.RPC_GEN_IMAGE] = {"data": envelope(fb.RPC_GEN_IMAGE, [[record]])}
+        client.responses[fb.RPC_MEDIA] = {"error": "transient"}
+
+        result = await client.generate_images("a duck", PROJECT)
+
+        assert not _is_error(result)
+        assert _extract_media_id(result, "GENERATE_IMAGE") == MEDIA
+        assert _extract_output_url(result, "GENERATE_IMAGE") == asb_url
+
+    @pytest.mark.parametrize('stage', ['transport', 'envelope', 'no_image'])
+    async def test_image_failure_logs_stage_without_response_content(self, client, caplog, stage):
+        marker = "PRIVATE_RESPONSE_CONTENT"
+        data = envelope(fb.RPC_GEN_IMAGE, [marker]) if stage == 'no_image' else marker
+        reply = {"id": OPERATION, "status": 200, "data": data}
+        if stage == 'transport':
+            reply["error"] = marker
+        client.responses[fb.RPC_GEN_IMAGE] = reply
+        assert _is_error(await client.generate_images("PRIVATE_PROMPT", PROJECT))
+        assert f"stage={stage} callback={OPERATION[:8]} status=200" in caplog.text
+        assert marker not in caplog.text and "PRIVATE_PROMPT" not in caplog.text
+        assert [call['rpcid'] for call in client.calls] == [fb.RPC_GEN_IMAGE]
+
+
+class TestGenerateImagesAsync:
+    async def test_z9catf_polls_ifxmud_and_resolves_signed_cdn_url_via_as29s(self, client, monkeypatch):
+        monkeypatch.setenv("FLOW_IMAGE_ASYNC_RPC", "1")
+        monkeypatch.setenv("FLOW_IMAGE_POLL_INTERVAL", "0")
+        asb_url = "https://lh3.googleusercontent.com/asb/AEOJRH_sample_token"
+        submit_payload = [[[MEDIA, PROJECT, OPERATION, None, None, [None] * 8 + [[6]]]]]
+        poll_pending = [[[MEDIA, PROJECT, OPERATION, None, None, [None] * 8 + [[2]]]]]
+        poll_done = [[[MEDIA, PROJECT, OPERATION, None, None, [None] * 8 + [[3], 1, asb_url], [[asb_url]]]]]
+        polls = iter([
+            {"data": envelope(fb.RPC_POLL_IMAGE, poll_pending)},
+            {"data": envelope(fb.RPC_POLL_IMAGE, poll_done)},
+        ])
+        client.responses[fb.RPC_GEN_IMAGE_ASYNC] = {"data": envelope(fb.RPC_GEN_IMAGE_ASYNC, submit_payload)}
+        client.responses[fb.RPC_POLL_IMAGE] = lambda _m: next(polls)
+        client.responses[fb.RPC_MEDIA] = {"data": envelope(fb.RPC_MEDIA, [MEDIA, PROJECT, OPERATION, None, None, [IMAGE_URL]])}
+
+        result = await client.generate_images("a duck", PROJECT, character_media_ids=["ref-a"])
+
+        assert not _is_error(result)
+        assert _extract_media_id(result, "GENERATE_IMAGE") == MEDIA
+        assert _extract_output_url(result, "GENERATE_IMAGE") == IMAGE_URL
+        assert [c["rpcid"] for c in client.calls] == [
+            fb.RPC_GEN_IMAGE_ASYNC, fb.RPC_POLL_IMAGE, fb.RPC_POLL_IMAGE, fb.RPC_MEDIA,
+        ]
+        assert client.calls[0]["captcha"] == fb.CAPTCHA_IMAGE
+        item = json.loads(json.loads(client.calls[0]["freq"])[0][0][1])[0][0]
+        assert item[2] == [["ref-a", None, None, None, fb.REF_TYPE_IMAGE]]
+
+    async def test_z9catf_poll_failure_code_4_fails_without_timeout(self, client, monkeypatch):
+        monkeypatch.setenv("FLOW_IMAGE_ASYNC_RPC", "1")
+        monkeypatch.setenv("FLOW_IMAGE_POLL_INTERVAL", "0")
+        submit_payload = [[[MEDIA, PROJECT, OPERATION, None, None, [None] * 8 + [[6]]]]]
+        poll_fail = [[[MEDIA, PROJECT, OPERATION, None, None, [None] * 8 + [[4, [None, "Unsafe image"]]]]]]
+        client.responses[fb.RPC_GEN_IMAGE_ASYNC] = {"data": envelope(fb.RPC_GEN_IMAGE_ASYNC, submit_payload)}
+        client.responses[fb.RPC_POLL_IMAGE] = {"data": envelope(fb.RPC_POLL_IMAGE, poll_fail)}
+
+        result = await client.generate_images("bad", PROJECT)
+
+        assert _is_error(result) and "operation failed" in result["error"]
+        assert [c["rpcid"] for c in client.calls] == [fb.RPC_GEN_IMAGE_ASYNC, fb.RPC_POLL_IMAGE]
+
+    async def test_z9catf_rejection_code_survives_raw_body(self, client, monkeypatch):
+        monkeypatch.setenv("FLOW_IMAGE_ASYNC_RPC", "1")
+        client.responses[fb.RPC_GEN_IMAGE_ASYNC] = _raw(
+            [["wrb.fr", fb.RPC_GEN_IMAGE_ASYNC, None, None, None, [7, None, [ERROR_INFO]], "generic"]],
+        )
+        result = await client.generate_images("a cat", PROJECT)
+        assert _is_error(result) and UNUSUAL in result["error"]
 
 
 def _raw(*chunks):

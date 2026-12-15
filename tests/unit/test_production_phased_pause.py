@@ -158,6 +158,7 @@ async def test_paused_image_does_not_take_queue_slot_from_ready_batch(phased):
 
 
 async def test_pause_between_claim_and_send_then_keep_in_flight_result(phased, monkeypatch):
+    monkeypatch.setenv('FLOW_IMAGE_ASYNC_RPC', '0')
     client, flow, runner = phased
     batch = await materialized(client, 1, review_mode='HYBRID', video_engine='MUSE')
     await generate_all_images(runner, batch)

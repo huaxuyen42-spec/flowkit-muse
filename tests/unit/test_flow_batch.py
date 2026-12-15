@@ -187,6 +187,40 @@ class TestReaders:
         url = f"https://{fb.MEDIA_HOST}/image/{self.MID}?sig=x"
         assert len(fb.read_images([url, url])) == 1
 
+    def test_images_are_read_from_asb_media_records_without_matching_references(self):
+        asb_url = "https://lh3.googleusercontent.com/asb/AEOJRH_sample_token"
+        project_id = "41f6c3f6-68f5-4e0f-ab90-cb9fa6e0e4b0"
+        ref_id = "62be7509-39ab-4230-8783-10765c619402"
+        record = [
+            self.MID, project_id, self.OP, None, None,
+            [[1797347122, 0], None, None, None, None, None, [[ref_id, None, None, None, 1]], None, [3], 1, asb_url],
+            [[None, 1, None, None, None, None, None, "prompt", 38, "", None, "", None, asb_url, 2, None, None, None, "image/png"],
+             None, [756, 1344], None, None, [asb_url]],
+        ]
+        assert fb.read_images([[record], 50]) == [fb.GeneratedImage(media_id=self.MID, url=asb_url)]
+        assert fb.read_images([[ref_id, None, None, None, 1]]) == []
+
+    def test_async_image_request_and_poll_readers_match_live_capture(self):
+        project_id = "41f6c3f6-68f5-4e0f-ab90-cb9fa6e0e4b0"
+        freq = fb.image_async_request(
+            "con vịt ú", project_id, aspect="IMAGE_ASPECT_RATIO_PORTRAIT",
+            seed=42, model="BELUGA", ref_media_ids=[self.MID],
+        )
+        outer = json.loads(freq)
+        assert outer[0][0][0] == fb.RPC_GEN_IMAGE_ASYNC
+        payload = json.loads(outer[0][0][1])
+        item = payload[0][0]
+        assert item[2] == [[self.MID, None, None, None, fb.REF_TYPE_IMAGE]]
+        assert item[3] == 42 and item[4] == fb.ASPECT_PORTRAIT and item[5] == "BELUGA"
+        assert item[7][5] == project_id and payload[2][5] == project_id
+        assert fb.read_image_async_submit([[[self.MID, project_id, self.OP]]]) == [self.MID]
+        poll_outer = json.loads(fb.poll_image_request([self.MID]))
+        assert poll_outer[0][0][0] == fb.RPC_POLL_IMAGE
+        assert json.loads(poll_outer[0][0][1]) == [[self.MID], None, None, [1]]
+        asb_url = "https://lh3.googleusercontent.com/asb/AEOJRH_sample"
+        polled = fb.read_image_poll([[[self.MID, project_id, self.OP, None, None, [None] * 8 + [[3], 1, asb_url]]]])
+        assert polled == [{"media_id": self.MID, "status_code": 3, "done": True, "failed": False, "error": None, "url": asb_url}]
+
     def test_text_video_submit_reads_media_and_workflow_ids(self):
         payload = [None, 10, [], [[self.MID, "project-1", self.OP, "CAE"]]]
         assert fb.read_text_video_submit(payload) == {

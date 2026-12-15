@@ -101,3 +101,12 @@ test('image toolbar in all modes; video toolbar unchanged, compact wording, no l
   for (const label of ['Tạm dừng tạo ảnh', 'Tiếp tục tạo ảnh', 'Tạm dừng tạo video', 'Tiếp tục tạo video', 'Đang tạm dừng']) assert.ok(control.includes(label))
   assert.ok(!control.includes('Tạm ngưng')); assert.ok(!control.includes('phased-pause-lane'))
 })
+
+test('manual image recovery remains available while new Flow dispatch is paused', () => {
+  const gallery = read('PhasedImageReview.tsx')
+  assert.ok(gallery.includes('disabled={disabled || !entry.can_upload_manual}'))
+  assert.ok(gallery.includes('disabled={disabled || !review.items.some(entry => entry.can_upload_manual)}'))
+  assert.ok(gallery.includes('if (!files.length || disabled || submitting.current) return'))
+  assert.ok(gallery.includes('if (!review || disabled || submitting.current) return'))
+  assert.ok(gallery.includes('disabled={disabled || !validRows.length'))
+})

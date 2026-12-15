@@ -351,6 +351,19 @@ async def test_a_re_delivered_callback_resolves_its_waiter_exactly_once(monkeypa
     assert future.result() == body                   # settled with the first delivery only
 
 
+@pytest.mark.parametrize('cancelled', [True, False])
+async def test_callback_to_closed_waiter_is_not_acknowledged(monkeypatch, cancelled):
+    future = asyncio.get_running_loop().create_future()
+    if cancelled:
+        future.cancel()
+    else:
+        future.set_exception(ConnectionError('Extension disconnected'))
+    request_id = str(uuid4())
+    monkeypatch.setattr(main_module, 'get_flow_client', lambda: SimpleNamespace(_pending={request_id: future}))
+    answer = await main_module.ext_callback(_Payload({'id': request_id, 'status': 200, 'data': 'late result'}))
+    assert answer == {'ok': False, 'reason': 'no matching pending request'}
+
+
 async def test_the_verification_round_is_bounded_by_wall_clock_not_by_interval_ticks(monkeypatch):
     """A round whose transport is slow must still end at the configured budget.
 

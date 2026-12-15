@@ -316,18 +316,31 @@ function keepAlive() {
   }
 }
 
-function sendToAgent(msg) {
+function sendToAgent(msg, responseSocket = ws) {
   // API responses (with msg.id) go via HTTP — immune to WS disconnect
   if (msg.id) {
-    fetch(`${AGENT_HTTP_URL}/api/ext/callback`, {
+    const body = JSON.stringify(msg);
+    return fetch(`${AGENT_HTTP_URL}/api/ext/callback`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(msg),
+      body,
+    }).then(async response => {
+      // fetch resolves on HTTP errors, and HTTP 200 can mean no pending waiter.
+      if (!response.ok || (await response.json())?.ok !== true) {
+        throw new Error('CALLBACK_NOT_ACKNOWLEDGED');
+      }
     }).catch(() => {
-      // HTTP failed — fallback to WS
-      if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+      if (responseSocket && responseSocket === ws && responseSocket.readyState === WebSocket.OPEN) {
+        try {
+          responseSocket.send(body);
+          console.warn('[FlowAgent] Callback unacknowledged; forwarded same response over WebSocket');
+          return;
+        } catch {
+          // The socket can close between the readyState check and send.
+        }
+      }
+      console.warn('[FlowAgent] Callback unacknowledged; original WebSocket unavailable');
     });
-    return;
   }
   // Non-response messages (ping, status) or no secret yet — use WS
   if (ws?.readyState === WebSocket.OPEN) {
@@ -488,7 +501,7 @@ const MAX_RPC_TEXT = 32000000; // the project listing alone is past 17 MB
 // Read only the project slots defined by the current batch builders. Never
 // infer a project from arbitrary UUIDs (media/operation IDs also use UUIDs).
 function batchProjectId(rpcid, freq) {
-  const scoped = ['maseQ', 'ogiZ0b', 'eb1hJf', 'MZZa6b', 'YhhmEf', 'Zzl0ze'];
+  const scoped = ['maseQ', 'ogiZ0b', 'Z9cAtf', 'eb1hJf', 'MZZa6b', 'YhhmEf', 'Zzl0ze'];
   if (!scoped.includes(rpcid)) return null;
   try {
     const envelope = JSON.parse(freq);
@@ -502,6 +515,8 @@ function batchProjectId(rpcid, freq) {
       if (!inner[0]?.startsWith('projects/')) throw new Error();
     } else if (rpcid === 'ogiZ0b') {
       ids = [inner[3]?.[5], ...inner[1].map(item => item[7]?.[5])];
+    } else if (rpcid === 'Z9cAtf') {
+      ids = [inner[2]?.[5], ...inner[0].map(item => item[7]?.[5])];
     } else {
       ids = [inner[rpcid === 'maseQ' ? 0 : 1]?.[5]];
     }
@@ -742,6 +757,7 @@ async function runBatchRpc(cmd) {
 
 async function handleBatchRpc(msg) {
   const { id, params } = msg;
+  const responseSocket = ws;
   const { rpcid, freq, captchaAction, match, flowTarget, validationOnly } = params || {};
   if (validationOnly) {
     let validation = { google_http_status: null, rpc_id: 'Zzl0ze', outcome: 'unknown', reason: 'invalid_request' };
@@ -756,11 +772,11 @@ async function handleBatchRpc(msg) {
         setState('idle');
       }
     }
-    sendToAgent({ id, validation });
+    await sendToAgent({ id, validation }, responseSocket);
     return;
   }
   if (!rpcid || !freq) {
-    sendToAgent({ id, status: 400, error: 'INVALID_BATCH_RPC' });
+    await sendToAgent({ id, status: 400, error: 'INVALID_BATCH_RPC' }, responseSocket);
     return;
   }
 
@@ -783,7 +799,7 @@ async function handleBatchRpc(msg) {
     if (out.error) {
       if (hasCaptcha) { metrics.failedCount++; metrics.lastError = out.error; }
       if (visible) updateRequestLog(id, { status: 'failed', error: out.error });
-      sendToAgent({ id, status: 502, error: out.error });
+      await sendToAgent({ id, status: 502, error: out.error }, responseSocket);
     } else {
       if (hasCaptcha) { metrics.successCount++; metrics.lastError = null; }
       if (visible) {
@@ -792,14 +808,14 @@ async function handleBatchRpc(msg) {
           responseSummary: (out.text || '').slice(0, 300),
         });
       }
-      sendToAgent({ id, status: out.status, data: out.text,
-        matched: out.matched, listingVerified: out.listingVerified });
+      await sendToAgent({ id, status: out.status, data: out.text,
+        matched: out.matched, listingVerified: out.listingVerified }, responseSocket);
     }
   } catch (e) {
     const err = e?.message || 'BATCH_RPC_FAILED';
     if (hasCaptcha) { metrics.failedCount++; metrics.lastError = err; }
     if (visible) updateRequestLog(id, { status: 'failed', error: err });
-    sendToAgent({ id, status: 500, error: err });
+    await sendToAgent({ id, status: 500, error: err }, responseSocket);
   }
 
   chrome.storage.local.set({ metrics });

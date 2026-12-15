@@ -35,6 +35,8 @@ BATCH_PATH = "/_/AiSandboxAngularFrontend/data/batchexecute"
 MEDIA_HOST = "flow-content.google"
 
 RPC_GEN_IMAGE = "ogiZ0b"
+RPC_GEN_IMAGE_ASYNC = "Z9cAtf"
+RPC_POLL_IMAGE = "iFxMud"
 RPC_GEN_VIDEO = "eb1hJf"
 RPC_GEN_VIDEO_INGREDIENTS = "MZZa6b"
 OMNI_INGREDIENTS_MODEL = "macaron_cookie_r2v_10s"
@@ -69,11 +71,17 @@ CAPTCHA_SLOT = "__CAPTCHA__"
 #: ``GEM_PIX_2`` is Nano Banana Pro, ``NARWHAL`` is Banana 2. Flow Kit uses Pro
 #: by default (see agent/models.json), which is also what the new path defaults
 #: to; a caller that wants Banana 2 has to name it.
-IMAGE_MODELS = {"GEM_PIX_2", "NARWHAL"}
+IMAGE_MODELS = {"GEM_PIX_2", "NARWHAL", "BELUGA", "BELUGA_THINKING_MED", "HARBOR_SEAL"}
 IMAGE_MODEL = "GEM_PIX_2"
 
 #: The nicknames models.json speaks, resolved to wire names.
-IMAGE_MODEL_BY_NICKNAME = {"NANO_BANANA_PRO": "GEM_PIX_2", "NANO_BANANA_2": "NARWHAL"}
+IMAGE_MODEL_BY_NICKNAME = {
+    "NANO_BANANA_PRO": "GEM_PIX_2",
+    "NANO_BANANA_2": "NARWHAL",
+    "NANO_BANANA_2_1": "BELUGA",
+    "NANO_BANANA_3": "BELUGA_THINKING_MED",
+    "NANO_BANANA_2_LITE": "HARBOR_SEAL",
+}
 
 #: Image aspect ratios, measured by generating one of each and reading the
 #: JPEG header. This slot was mistaken for a variant count at first — 1 means
@@ -363,6 +371,75 @@ def omni_ingredients_request(prompt: str, project_id: str, source_media_id: str,
                           [[item], _context(project_id), [_client_uuid(), _INGREDIENTS_CONTROL[model]]])
 
 
+IMAGE_POLL_DONE = 3
+IMAGE_POLL_FAILED = 4
+
+
+def image_async_request(prompt: str, project_id: str, count: int = 1,
+                        aspect: Any = ASPECT_SQUARE, seed: Optional[int] = None,
+                        prompts: Optional[list[str]] = None,
+                        model: str = IMAGE_MODEL,
+                        ref_media_ids: Optional[list[str]] = None) -> str:
+    """Async image generation submit (`Z9cAtf`), polled with `iFxMud`."""
+    ratio = resolve_aspect(aspect)
+    base = seed if seed is not None else random.randint(1, 10**9)
+    items = []
+    for index in range(max(1, count)):
+        text = prompts[index] if prompts and index < len(prompts) else prompt
+        refs = [_reference(mid) for mid in (ref_media_ids or [])] or None
+        items.append([None, None, refs, base + index * 9973, ratio, model, None,
+                      _context(project_id), [[[text]]], None, None, None,
+                      _client_uuid(), _client_uuid(), 3, None, None, 1])
+    return build_envelope(RPC_GEN_IMAGE_ASYNC,
+                          [items, None, _context(project_id), [_client_uuid()]])
+
+
+def poll_image_request(media_ids: list[str]) -> str:
+    """Poll one or more async image media IDs (`iFxMud`)."""
+    return build_envelope(RPC_POLL_IMAGE, [list(media_ids), None, None, [1]])
+
+
+def read_image_async_submit(payload: Any) -> list[str]:
+    """Extract submitted media UUIDs from a `Z9cAtf` response payload."""
+    records = payload[0] if isinstance(payload, list) and payload else None
+    if not isinstance(records, list):
+        return []
+    media_ids: list[str] = []
+    seen: set[str] = set()
+    for record in records:
+        mid = record[0] if isinstance(record, list) and record else None
+        if isinstance(mid, str) and _UUID_RE.fullmatch(mid) and mid not in seen:
+            seen.add(mid)
+            media_ids.append(mid)
+    return media_ids
+
+
+def read_image_poll(payload: Any) -> list[dict]:
+    """Read per-media status from an `iFxMud` poll response."""
+    records = payload[0] if isinstance(payload, list) and payload else None
+    if not isinstance(records, list):
+        return []
+    out: list[dict] = []
+    for record in records:
+        if not isinstance(record, list) or not record or not isinstance(record[0], str):
+            continue
+        detail = record[5] if len(record) > 5 and isinstance(record[5], list) else None
+        block = detail[8] if detail and len(detail) > 8 and isinstance(detail[8], list) else None
+        code = block[0] if block and isinstance(block[0], int) else None
+        imgs = read_images([record])
+        url = imgs[0].url if imgs else None
+        error = read_operation_error(record) if code == IMAGE_POLL_FAILED else None
+        out.append({
+            "media_id": record[0],
+            "status_code": code,
+            "done": code == IMAGE_POLL_DONE or bool(url),
+            "failed": code == IMAGE_POLL_FAILED,
+            "error": error,
+            "url": url,
+        })
+    return out
+
+
 def image_request(prompt: str, project_id: str, count: int = 1,
                   aspect: Any = ASPECT_SQUARE, seed: Optional[int] = None,
                   prompts: Optional[list[str]] = None,
@@ -496,12 +573,21 @@ def _walk_lists(node: Any):
             yield from _walk_lists(item)
 
 
-def read_images(payload: Any) -> list[GeneratedImage]:
-    """Signed CDN urls come back inline on the image call — one per variant.
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_ASB_IMAGE_URL_RE = re.compile(
+    r"^https://(?:lh3\.googleusercontent\.com|flow\.google\.com)/asb/"
+)
 
-    The media id is read out of the url path rather than from a fixed index:
-    the url is the thing we actually need, and pairing them at the source keeps
-    a reshuffled response from mismatching ids to pictures.
+
+def read_images(payload: Any) -> list[GeneratedImage]:
+    """Read generated image records from a batchexecute image payload.
+
+    Prefer signed ``flow-content.google/image/<media_id>`` URLs when present.
+    Since December 2026 Flow can instead return media records whose inline URL
+    points to ``lh3.googleusercontent.com/asb/...`` (which requires resolving a
+    downloadable CDN URL via ``as29s`` using the record's leading ``media_id``).
     """
     images: list[GeneratedImage] = []
     seen: set[str] = set()
@@ -513,6 +599,24 @@ def read_images(payload: Any) -> list[GeneratedImage]:
             continue
         seen.add(media_id)
         images.append(GeneratedImage(media_id=media_id, url=text))
+    if images:
+        return images
+    for node in _walk_lists(payload):
+        if len(node) < 6:
+            continue
+        media_id = node[0]
+        project_id = node[1]
+        if not (isinstance(media_id, str) and _UUID_RE.fullmatch(media_id)):
+            continue
+        if project_id is not None and not (isinstance(project_id, str) and _UUID_RE.fullmatch(project_id)):
+            continue
+        if media_id in seen:
+            continue
+        url = next((s for s in _walk_strings(node[5:]) if _ASB_IMAGE_URL_RE.match(s)), None)
+        if not url:
+            continue
+        seen.add(media_id)
+        images.append(GeneratedImage(media_id=media_id, url=url))
     return images
 
 

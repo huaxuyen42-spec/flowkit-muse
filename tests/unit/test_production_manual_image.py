@@ -100,6 +100,8 @@ async def test_manual_upload_after_flow_failure_and_late_result(phased, database
     await database.commit()
     before = (await review(http, batch))['items'][0]
     assert before['image_state'] == state and before['can_upload_manual']
+    pause_url = f"/api/production/input-batches/{batch['id']}/phased/pause"
+    assert (await http.put(pause_url, json={'image_paused': True})).status_code == 200
     count = await request_count(database)
     response = await upload(http, batch, before, image_bytes(90, 160), use_now=True)
     assert response.status_code == 200, response.text
@@ -110,6 +112,7 @@ async def test_manual_upload_after_flow_failure_and_late_result(phased, database
     assert [(v['version'], v['image_engine'], v['status']) for v in item['versions']] == [(1, 'FLOW', 'READY'), (2, 'MANUAL', 'READY')]
     assert item['selected_asset_id'] == selected and len(flow.images) == 1
     assert await request_count(database) == count
+    assert (await http.get(pause_url)).json()['image_paused'] is True
 
 
 @pytest.mark.parametrize('approved', [False, True])

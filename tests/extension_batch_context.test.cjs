@@ -17,6 +17,7 @@ function command(rpcid = 'maseQ', project = PROJECT) {
   let inner;
   if (rpcid === 'maseQ') inner = [context(project), 'fixture-image', 'image/jpeg', 1, null, null, null, null, 'ref.jpg', null, UUID, UUID];
   if (rpcid === 'ogiZ0b') inner = [null, [[null, null, null, 42, 2, 'NARWHAL', null, context(project), [[['go']]]]], 1, context(project), [UUID]];
+  if (rpcid === 'Z9cAtf') inner = [[[null, null, null, 42, 2, 'BELUGA', null, context(project), [[['go']]]]], null, context(project), [UUID]];
   if (['eb1hJf', 'YhhmEf'].includes(rpcid)) inner = [[[[null, null, [[['go']]]], 'model', 1]], context(project), [UUID, 2]];
   if (rpcid === 'MZZa6b') inner = [[[[null, null, [[['go']]]], [[null, UUID]], 'macaron_cookie_r2v_10s', 1, null, [null, null, null, null, UUID, UUID]]], context(project), [UUID, 1]];
   if (rpcid === 'Zzl0ze') inner = [`projects/${project}`, null, null, null, [1]];
@@ -31,13 +32,13 @@ function command(rpcid = 'maseQ', project = PROJECT) {
 function harness(initialTabs, options = {}) {
   const tabs = new Map(initialTabs.map(t => [t.id, { ...t }]));
   const captchaPages = new Map();
-  const calls = { captcha: [], fetch: [], scripts: [], created: [], reload: [], logs: [], writes: [], messages: [], bridge: [] };
+  const calls = { captcha: [], fetch: [], scripts: [], created: [], reload: [], logs: [], writes: [], messages: [], bridge: [], ws: [] };
   const event = () => ({ addListener() {} });
   class FakeWebSocket {
     static CONNECTING = 0;
     static OPEN = 1;
     constructor() { this.readyState = 0; }
-    send() {}
+    send(body) { calls.ws.push(JSON.parse(body)); }
   }
   const chrome = {
     action: { setBadgeBackgroundColor() {}, setBadgeText() {} },
@@ -91,12 +92,13 @@ function harness(initialTabs, options = {}) {
     } },
   };
   const worker = vm.createContext({ URL, URLSearchParams, WebSocket: FakeWebSocket, chrome,
-    console: { log: (...args) => calls.logs.push(args.join(' ')), error: (...args) => calls.logs.push(args.join(' ')) },
+    console: { log: (...args) => calls.logs.push(args.join(' ')), error: (...args) => calls.logs.push(args.join(' ')), warn: (...args) => calls.logs.push(args.join(' ')) },
     navigator: { userAgent: 'OfflineTest' },
     fetch: async (url, init) => {
       assert.ok(url.endsWith('/api/ext/callback'), 'Only offline callback fixture is allowed');
       calls.bridge.push(JSON.parse(init.body));
-      return {};
+      if (options.callbackRejected) return { ok: false, status: 503 };
+      return { ok: true, json: async () => ({ ok: true }) };
     },
     clearInterval() {}, clearTimeout() {}, setInterval() { return 1; },
     setTimeout(fn, delay) { if (delay < 30000) queueMicrotask(fn); return 1; },
@@ -116,11 +118,24 @@ function harness(initialTabs, options = {}) {
   if (options.connection) connection(options.connection);
   return { calls, tabs, captchaPages, run: cmd => worker.runBatchRpc(cmd),
     connection, list: () => worker.listFlowTabs(),
+    openSocket: () => vm.runInContext('ws = new WebSocket(); ws.readyState = WebSocket.OPEN;', worker),
     handle: cmd => worker.handleBatchRpc({ id: cmd.id, params: cmd }) };
 }
 
 const CONNECTION = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const binding = (extra = {}) => ({ project_id: PROJECT, account_path: '/u/1', tab_id: 2, connection_id: CONNECTION, ...extra });
+
+test('image callback rejection forwards the result without another Flow request', async () => {
+  const response = 'fixture image response from the original request';
+  const h = harness([tab(2)], { connection: CONNECTION, response, callbackRejected: true });
+  h.openSocket();
+  await h.handle({ ...command('Z9cAtf'), flowTarget: binding() });
+  assert.equal(h.calls.fetch.length, 1);
+  assert.equal(h.calls.captcha.length, 1);
+  assert.equal(h.calls.bridge.length, 1);
+  assert.equal(h.calls.bridge[0].data, response);
+  assert.deepEqual(h.calls.ws, h.calls.bridge);
+});
 const endpoints = (ws, http, token = true) => ({
   ws, http, ...(token ? {
     [ws === 'ws://127.0.0.1:9222' ? 'prodExplicitTab' : 'phasedLiveExplicitTab']: 'ACCOUNT_UNVERIFIED_ACCEPTED',
@@ -196,7 +211,7 @@ test('discovery returns explicit account/project tabs with session identity, wit
   h.connection(null); assert.equal((await h.list()).length, 0);
 });
 
-for (const rpc of ['maseQ', 'ogiZ0b', 'eb1hJf', 'MZZa6b', 'Zzl0ze', 'as29s', 'jwpduf']) {
+for (const rpc of ['maseQ', 'ogiZ0b', 'Z9cAtf', 'eb1hJf', 'MZZa6b', 'Zzl0ze', 'as29s', 'jwpduf']) {
   test(`${rpc}: binding selects B once despite A having same UUID in a different account`, async () => {
     const h = harness([tab(1, projectUrl('/u/0')), tab(2), tab(3, projectUrl('/u/1', OTHER))], {connection: CONNECTION});
     await h.handle({...command(rpc), flowTarget: binding()});

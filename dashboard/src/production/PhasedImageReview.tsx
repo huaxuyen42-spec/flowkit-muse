@@ -247,7 +247,7 @@ export function PhasedImageReview({ batchId, orientation, locked, refreshKey, ac
     }
   }
   async function previewFiles(files: File[], items: PhasedReviewItem[], target?: PhasedReviewItem) {
-    if (!files.length || imageDisabled || submitting.current) return
+    if (!files.length || disabled || submitting.current) return
     setSingleUpload(!!target)
     setUseImmediately(true)
     setUploadRows(matchManualImages(files, items, target))
@@ -258,7 +258,7 @@ export function PhasedImageReview({ batchId, orientation, locked, refreshKey, ac
   }
 
   async function confirmBatchFiles() {
-    if (!review || imageDisabled || submitting.current) return
+    if (!review || disabled || submitting.current) return
     const rows = validateManualImages(uploadRows, review.items).filter(row => row.item && !row.error)
     if (!rows.length || rows.some(row => row.aspectWarning === undefined)) return
     setUploadRows([])
@@ -308,7 +308,7 @@ export function PhasedImageReview({ batchId, orientation, locked, refreshKey, ac
         <Button type="button" variant="outline" disabled={disabled || zipping || downloadable.length === 0} title="Tải đúng ảnh đang dùng của các sản phẩm đã chọn, gộp thành một file ZIP" onClick={() => void downloadSelected()}>{zipping ? 'Đang tải ảnh…' : `Tải ảnh đã chọn (${downloadable.length})`}</Button>
         {muse && <><input ref={singleInput} hidden type="file" onChange={e => { const file = e.target.files?.[0]; if (file && uploadTarget.current) void previewFiles([file], review.items, uploadTarget.current); e.target.value = '' }} />
           <input ref={batchInput} hidden type="file" multiple onChange={e => { void previewFiles(Array.from(e.target.files ?? []), review.items); e.target.value = '' }} />
-          <Button type="button" variant="outline" disabled={imageDisabled || !review.items.some(entry => entry.can_upload_manual)} onClick={() => batchInput.current?.click()}>Tải ảnh tay hàng loạt</Button></>}
+          <Button type="button" variant="outline" disabled={disabled || !review.items.some(entry => entry.can_upload_manual)} onClick={() => batchInput.current?.click()}>Tải ảnh tay hàng loạt</Button></>}
         <Button type="button" disabled={disabled || selectedCount === 0 || pause.videoPaused} onClick={() => void startVideos()}>{continueLabel(selectedCount)}</Button></div>
     </div>
     <div className="phased-select-bar">
@@ -357,7 +357,7 @@ export function PhasedImageReview({ batchId, orientation, locked, refreshKey, ac
           <input type="checkbox" checked={useImmediately} onChange={event => setUseImmediately(event.target.checked)} />
           Dùng ngay ảnh vừa tải
         </label>
-        <Button type="button" disabled={imageDisabled || !validRows.length || validRows.some(row => row.aspectWarning === undefined)} onClick={() => void confirmBatchFiles()}>Xác nhận tải ảnh</Button>
+        <Button type="button" disabled={disabled || !validRows.length || validRows.some(row => row.aspectWarning === undefined)} onClick={() => void confirmBatchFiles()}>Xác nhận tải ảnh</Button>
       </DialogContent>
     </Dialog>}
     <div className="phased-grid">{review.items.map(entry => {
@@ -381,7 +381,7 @@ export function PhasedImageReview({ batchId, orientation, locked, refreshKey, ac
           <div className="phased-card-actions">
             <div className="phased-card-action-row">
               <Button type="button" size="xs" variant="outline" disabled={imageDisabled || !entry.can_regenerate} title={entry.regenerate_block_reason || undefined} onClick={() => void quickRegenerate(entry)}>Tạo lại</Button>
-              {muse && <Button type="button" size="xs" variant="outline" disabled={imageDisabled || !entry.can_upload_manual} title={entry.manual_upload_block_reason || 'Dùng ảnh của bạn thay ảnh Flow cho sản phẩm này'} onClick={() => { uploadTarget.current = entry; singleInput.current?.click() }}>Tải ảnh tay</Button>}
+              {muse && <Button type="button" size="xs" variant="outline" disabled={disabled || !entry.can_upload_manual} title={entry.manual_upload_block_reason || 'Dùng ảnh của bạn thay ảnh Flow cho sản phẩm này'} onClick={() => { uploadTarget.current = entry; singleInput.current?.click() }}>Tải ảnh tay</Button>}
             </div>
             <Button type="button" size="xs" variant="outline" disabled={imageDisabled || !entry.can_regenerate} title={entry.regenerate_block_reason || undefined} onClick={() => show(entry, true)}>Sửa prompt &amp; tạo lại</Button>
             {entry.can_retry_upload && <Button type="button" size="xs" variant="outline" disabled={imageDisabled} title={entry.retry_upload_reason || undefined} onClick={() => void retryUpload(entry)}>Thử lại upload ảnh tham chiếu</Button>}

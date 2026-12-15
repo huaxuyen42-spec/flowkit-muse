@@ -241,14 +241,14 @@ async def ext_callback(request: Request):
                 str(req_id)[:8] if req_id else "none",
                 len(client._pending),
                 "yes" if req_id and req_id in client._pending else "no")
-    if req_id and req_id in client._pending:
-        future = client._pending[req_id]
-        try:
-            future.set_result(data)
-        except asyncio.InvalidStateError:
-            pass
-        return {"ok": True}
-    return {"ok": False, "reason": "no matching pending request"}
+    future = client._pending.get(req_id) if req_id else None
+    if future is None or future.cancelled():
+        return {"ok": False, "reason": "no matching pending request"}
+    if not future.done():
+        future.set_result(data)
+    elif future.exception() is not None:
+        return {"ok": False, "reason": "no matching pending request"}
+    return {"ok": True}
 
 
 @app.get("/health")
