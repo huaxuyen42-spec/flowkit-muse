@@ -38,11 +38,11 @@ D:\Work\
 ```powershell
 mkdir D:\Work
 cd D:\Work
-git clone https://github.com/huaxuyen42-spec/flowkit-muse.git flowkit-muse
-git clone https://github.com/huaxuyen42-spec/muse2api-gateway.git muse2api-czg
+git clone "<URL-repo-flowkit-muse>" flowkit-muse
+git clone "<URL-repo-muse-gateway>" muse2api-czg
 ```
 
-Cả hai repository đều công khai (PUBLIC), clone trực tiếp qua HTTPS và **không cần đăng nhập GitHub**. Giữ tên thư mục cài đặt `muse2api-czg` (dù tên repository là `muse2api-gateway`), hoặc chỉ định `-GatewayDir` khi chạy `setup.ps1` lần đầu.
+Nếu dùng thư mục mã nguồn xuất sẵn tên `muse-gateway`, đổi tên bản cài thành `muse2api-czg` cạnh `flowkit-muse`, hoặc chỉ định `-GatewayDir` khi setup lần đầu.
 
 ### 2.2. Chạy `setup.ps1`
 
@@ -109,8 +109,6 @@ Khi chạy thành công:
 5. Kiểm tra góc dưới bên trái giao diện FlowKit Dashboard: trạng thái chuyển sang **Extension connected** (hoặc `http://127.0.0.1:8100/health` trả `"extension_connected": true`).
 6. Trong màn **Tạo nhiều video — Flow x Muse** (`/production/bulk/muse`), ở mục **Flow project**, bấm **Làm mới** và chọn đúng tab Google Flow đang mở.
 
-> **Cảnh báo an toàn tài khoản Flow:** **không chuyển tài khoản Google trong cùng tab Flow đang được sử dụng để sản xuất.** Khi liên kết tab dạng `https://flow.google.com/project/<uuid>` không có `/u/N/`, FlowKit khóa đúng URL project, tab và phiên kết nối; việc đổi tài khoản trong cùng tab mà URL không đổi có thể không được phát hiện. Muốn dùng tài khoản Google khác, hãy mở một tab/hồ sơ Chrome riêng và chọn lại trong mục **Flow project**.
-
 *(Nếu muốn gắn mặc định một project UUID cũ cho các API CLI, có thể điền `FLOW_PROJECT_ID=<uuid>` trong `.env`, nhưng với giao diện Flow x Muse bạn chọn trực tiếp tab đang mở ở bước trên.)*
 
 ---
@@ -126,6 +124,8 @@ FlowKit không lưu cookie Muse; toàn bộ tài khoản và cookie do **Muse Ga
    - Tải và cài extension nhập cookie tại `http://127.0.0.1:18610/admin/extension`, đăng nhập `muse.ai` trên Chrome rồi bấm nhập cookie.
    - Hoặc chạy script hỗ trợ `tools\get_muse_cookie.py` trong thư mục Muse Gateway.
 5. Quay lại Tab 1 của FlowKit (`/production/bulk/muse`) để kiểm tra danh sách **Tài khoản Muse trong gateway** hiển thị trạng thái sẵn sàng và quota tuần.
+
+> **Ngôn ngữ giao diện `muse.ai`:** Không bắt buộc chuyển tài khoản Muse sang tiếng Anh. Muse Gateway hỗ trợ trực tiếp giao diện **tiếng Việt**, **tiếng Anh** và **tiếng Trung**.
 
 ---
 
