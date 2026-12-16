@@ -179,6 +179,34 @@ test('production account-unverified tab dispatches only the exact bound tab', as
   assert.equal(h.calls.fetch.length, 1);
 });
 
+test('Flow URL variants: /u/N/, /project/<uuid>, trailing slash accepted; query/hash/subpath/leading-zero rejected', async () => {
+  const h = harness([
+    tab(1, `https://flow.google.com/u/0/project/${PROJECT}`),
+    tab(2, `https://flow.google.com/u/12/project/${OTHER}/`),
+    tab(3, `https://flow.google.com/project/${PROJECT}`),
+    tab(4, `https://flow.google.com/project/${OTHER.toUpperCase()}/`),
+    tab(5, `https://flow.google.com/project/${PROJECT}?authuser=1`),
+    tab(6, `https://flow.google.com/project/${PROJECT}#sec`),
+    tab(7, `https://flow.google.com/project/${PROJECT}/edit`),
+    tab(8, `https://flow.google.com/u/01/project/${PROJECT}`),
+    tab(9, 'https://flow.google.com/u/0/'),
+  ], { endpoints: PRODUCTION, connection: CONNECTION });
+  const tabs = await h.list();
+  assert.deepEqual(Array.from(tabs, t => [t.binding.tab_id, t.binding.account_path, t.binding.project_id, t.binding.selected_url || '']), [
+    [1, '/u/0', PROJECT, ''],
+    [2, '/u/12', OTHER, ''],
+    [3, '', PROJECT, `https://flow.google.com/project/${PROJECT}`],
+    [4, '', OTHER, `https://flow.google.com/project/${OTHER}`],
+  ]);
+  const slashTarget = tabs[3].binding;
+  const ok = await h.run({ ...command('Zzl0ze', OTHER), flowTarget: slashTarget });
+  assert.equal(ok.error, undefined);
+  assert.equal(h.calls.fetch[0].tabId, 4);
+  h.tabs.get(4).url += '?authuser=2';
+  const bad = await h.run({ ...command('Zzl0ze', OTHER), flowTarget: slashTarget });
+  assert.equal(bad.error, 'FLOW_TARGET_TAB_MISMATCH');
+});
+
 for (const change of ['none', 'closed', 'project', 'account', 'connection', 'query']) {
   test(`explicit staging exact tab, no fallback: ${change}`, async () => {
     const h = harness([tab(1, projectUrl('')), tab(2, projectUrl(''))], {explicitStaging: true, connection: CONNECTION});

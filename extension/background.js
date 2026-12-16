@@ -545,13 +545,27 @@ function flowTabContext(tabUrl) {
   };
 }
 
+function canonicalExplicitProjectUrl(tabUrl) {
+  try {
+    const url = new URL(tabUrl);
+    if (url.origin !== 'https://flow.google.com' || url.username || url.password || url.search || url.hash) {
+      return null;
+    }
+    const match = url.pathname.match(/^\/project\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i);
+    return match ? `https://flow.google.com/project/${match[1].toLowerCase()}` : null;
+  } catch {
+    return null;
+  }
+}
+
 function boundTabMatches(tab, target) {
   if (!tab || tab.id !== target.tab_id || tab.pendingUrl) return false;
   try {
     const url = new URL(tab.url);
     const context = flowTabContext(tab.url);
     if (target.account_path === '') {
-      return validTarget(target) && tab.url === target.selected_url &&
+      const canonical = canonicalExplicitProjectUrl(tab.url);
+      return validTarget(target) && canonical === target.selected_url &&
         context.projectId === target.project_id && context.accountPath === '';
     }
     return url.origin === 'https://flow.google.com' && !url.username && !url.password &&
@@ -568,7 +582,11 @@ async function listFlowTabs() {
       const context = flowTabContext(tab.url);
       const binding = { project_id: context.projectId, account_path: context.accountPath,
         tab_id: tab.id, connection_id: flowConnectionId };
-      if (!context.accountPath && PHASED_LIVE_EXPLICIT_TAB) binding.selected_url = tab.url;
+      if (!context.accountPath && PHASED_LIVE_EXPLICIT_TAB) {
+        const canonical = canonicalExplicitProjectUrl(tab.url);
+        if (!canonical) return [];
+        binding.selected_url = canonical;
+      }
       if (!validTarget(binding) || !boundTabMatches(tab, binding)) return [];
       return [{ binding, name: tab.title || context.projectId, url: tab.url }];
     } catch { return []; }
@@ -659,7 +677,8 @@ async function runBatchRpc(cmd) {
     func: async (rpcid, freqStr, maxText, match, context, validationOnly) => {
       // Fail before fetch if the tab navigated while CAPTCHA was being minted.
       if (location.origin !== context.origin || location.pathname !== context.sourcePath ||
-          (context.selectedUrl && location.href !== context.selectedUrl)) {
+          (context.selectedUrl && (location.search || location.hash ||
+            `${location.origin}${location.pathname.replace(/\/$/, '').toLowerCase()}` !== context.selectedUrl))) {
         return { error: 'FLOW_PROJECT_CONTEXT_MISMATCH' };
       }
       const wiz = globalThis.WIZ_global_data || {};

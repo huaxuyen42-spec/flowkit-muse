@@ -109,6 +109,8 @@ Khi chạy thành công:
 5. Kiểm tra góc dưới bên trái giao diện FlowKit Dashboard: trạng thái chuyển sang **Extension connected** (hoặc `http://127.0.0.1:8100/health` trả `"extension_connected": true`).
 6. Trong màn **Tạo nhiều video — Flow x Muse** (`/production/bulk/muse`), ở mục **Flow project**, bấm **Làm mới** và chọn đúng tab Google Flow đang mở.
 
+> **Lưu ý URL tab Google Flow:** Trên cặp cổng mặc định `8100 / 9222`, FlowKit hỗ trợ sẵn cả URL có chỉ số tài khoản (`https://flow.google.com/u/N/project/<uuid>`) lẫn URL trực tiếp (`https://flow.google.com/project/<uuid>`) mà không cần chỉnh `.env` thủ công (áp dụng cho cả cài mới và cập nhật từ bản cũ). Nếu Chrome đăng nhập nhiều tài khoản Google, ưu tiên mở tab dạng `/u/N/project/<uuid>` để khóa đúng tài khoản; có thể đặt `FLOW_PROD_EXPLICIT_TAB=OFF` trong `.env` nếu chỉ muốn cho phép tab `/u/N/`. Khi cập nhật từ bản cũ, nhớ bấm **Reload** cho Extension Flow tại `chrome://extensions`.
+
 *(Nếu muốn gắn mặc định một project UUID cũ cho các API CLI, có thể điền `FLOW_PROJECT_ID=<uuid>` trong `.env`, nhưng với giao diện Flow x Muse bạn chọn trực tiếp tab đang mở ở bước trên.)*
 
 ---
@@ -175,6 +177,7 @@ Sau khi sửa `.env`, tắt hai cửa sổ Backend/Dashboard cũ và chạy lạ
 | `start_flowkit.bat` báo thiếu `MUSE2API_KEY` | `<MUSE2API_DIR>\.env` chưa có khóa hoặc đang giữ giá trị mẫu. Chạy lại `setup.ps1` (nếu chưa có `.env` Gateway) hoặc điền khóa hợp lệ vào `<MUSE2API_DIR>\.env`. |
 | Giao diện báo `Không mở được giao diện do chưa đọc được cấu hình chế độ hiển thị` | Backend chưa chạy hoặc chưa phản hồi `/api/production/ui-config`. Kiểm tra cửa sổ Backend rồi bấm **Thử lại**. |
 | `Extension disconnected` | Extension Flow chưa nạp trong Chrome, hoặc chưa có tab `https://flow.google.com/` đăng nhập đang mở. Kiểm tra `chrome://extensions` và tải lại tab Flow. |
+| Không thấy tab Project Flow trong danh sách (`Flow project`) | Đảm bảo tab đang mở đúng trang Project (`https://flow.google.com/project/<uuid>` hoặc `/u/N/project/<uuid>`, không có `?authuser=...`), chạy trên cổng mặc định `8100 / 9222` (nếu đổi cổng thì cần dùng URL `/u/N/project/<uuid>`), và bấm **Reload** cho Extension Flow tại `chrome://extensions` sau khi cập nhật. |
 | Không thấy tùy chọn ảnh Muse (`Muse (chưa bật)`) | Kiểm tra đủ 6 điều kiện của safety gate mục 6 và khởi động lại qua `start_flowkit.bat`. |
 | Không bật được Muse Gateway từ UI | Kiểm tra `<MUSE2API_DIR>` tồn tại `app.py`, `.venv\Scripts\python.exe`, `.env` có `MUSE2API_KEY`, và không có chương trình khác chiếm cổng `18610`. |
 

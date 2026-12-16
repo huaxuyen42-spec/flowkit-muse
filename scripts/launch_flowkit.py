@@ -147,6 +147,23 @@ def resolve_runtime_env(
     # Normalize MUSE2API_DIR relative to root if a relative path was entered.
     backend_env["MUSE2API_DIR"] = _resolve_dir(backend_env["MUSE2API_DIR"], root)
 
+    # Enable account-unverified https://flow.google.com/project/<uuid> selection
+    # out of the box on the pinned default Production ports (both fresh installs
+    # and upgrades from older .env files), while honoring any explicit override
+    # (e.g. FLOW_PROD_EXPLICIT_TAB=OFF) and never widening non-default ports.
+    explicit_tab_configured = (
+        "FLOW_PROD_EXPLICIT_TAB" in proc_env
+        or "FLOW_PROD_EXPLICIT_TAB" in local_values
+    )
+    if (
+        not explicit_tab_configured
+        and backend_env["API_HOST"] == "127.0.0.1"
+        and backend_env["WS_HOST"] == "127.0.0.1"
+        and str(backend_env["API_PORT"]).strip() == "8100"
+        and str(backend_env["WS_PORT"]).strip() == "9222"
+    ):
+        backend_env["FLOW_PROD_EXPLICIT_TAB"] = "ACCOUNT_UNVERIFIED_ACCEPTED"
+
     # Validate FLOWKIT_MODES early using backend's own parser.
     try:
         modes = parse_ui_modes(backend_env["FLOWKIT_MODES"])
