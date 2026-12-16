@@ -37,6 +37,10 @@ HARD_CAP_FAILED_TRIES = 10
 NEEDS_OPERATOR_CODES = ('REFUSAL_POLICY',)
 SHORT_COOLDOWN = timedelta(seconds=60)
 LIMIT_COOLDOWN = timedelta(hours=24)
+# Weekly video limit cycle is independent of token quota; when upstream provides no
+# explicit reset timestamp, probe every 6h instead of hard-locking 7 days or guessing
+# from the token weekly_reset date.
+WEEKLY_VIDEO_PROBE_COOLDOWN = timedelta(hours=6)
 BACKOFF_STEPS = (30, 60, 120)
 
 _MONTHS = {m: i for i, m in enumerate(
@@ -119,10 +123,9 @@ def extra_tokens_allowed():
     return os.environ.get(ALLOW_EXTRA_TOKENS_ENV) == '1'
 
 
-# Only these two live in our own rows, so only these two can be cleared from the
-# dashboard. Quota is recomputed from Muse on every read and a gateway-side block
-# belongs to the gateway console, so offering an unblock button there is a dead end.
-UNBLOCKABLE_CODES = ('BLOCKED', 'COOLDOWN')
+# Only these live in our own rows, so only these can be cleared from the dashboard
+# (e.g. after upgrading or confirming on muse.ai that the weekly video limit reopened).
+UNBLOCKABLE_CODES = ('BLOCKED', 'COOLDOWN', 'WEEKLY_VIDEO_LIMIT')
 
 
 def can_unblock(block_code):
@@ -161,6 +164,23 @@ def account_effect(code, now, quota=None, *, video_limit_reset_at=None):
             pass
         until = reset if reset and reset > now else now + LIMIT_COOLDOWN
         return dict(cooldown_until=until, reason='Muse báo chạm giới hạn tạo video theo ngày.')
+    if code == 'WEEKLY_VIDEO_LIMIT':
+        reset = None
+        try:
+            parsed = datetime.fromisoformat(video_limit_reset_at.replace('Z', '+00:00'))
+            if parsed.tzinfo:
+                reset = parsed.astimezone(timezone.utc)
+        except (AttributeError, ValueError, OverflowError):
+            pass
+        known = bool(reset and reset > now)
+        until = reset if known else now + WEEKLY_VIDEO_PROBE_COOLDOWN
+        reason = ('Hết hạn mức video tuần trên Muse.'
+                  if known else 'Hết hạn mức video tuần trên Muse (chưa rõ giờ mở lại; tạm nghỉ chờ kiểm tra lại).')
+        return dict(
+            weekly_video_limit_until=until,
+            weekly_video_limit_reset_known=known,
+            reason=reason,
+        )
     if code in ('AUTH',):
         return dict(blocked_reason='Phiên đăng nhập Muse lỗi; cần nhập lại cookie rồi mở khóa.')
     if code in ('PROXY',):
@@ -190,7 +210,8 @@ def clip_waiting(clip_tasks, max_attempts):
     if failed and str(failed[-1]['error_code'] or '').upper() in NEEDS_OPERATOR_CODES:
         return False, 'needs_operator'
     faults = sum(str(t['error_code'] or '').upper() in CLIP_FAULT_CODES for t in failed)
-    if faults >= max_attempts or len(failed) >= HARD_CAP_FAILED_TRIES:
+    capped_fails = sum(str(t['error_code'] or '').upper() not in ('WEEKLY_VIDEO_LIMIT', 'LIMIT_REACHED') for t in failed)
+    if faults >= max_attempts or capped_fails >= HARD_CAP_FAILED_TRIES:
         return False, 'exhausted'
     return True, 'waiting'
 

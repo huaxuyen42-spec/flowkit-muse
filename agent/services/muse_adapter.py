@@ -258,14 +258,21 @@ async def poll_attempt(attempt_id, client=None):
         return {**await _ingest(row, client, detail), 'gateway_reachable': True}
     if status == 'failed':
         code = detail.get('error_code') or 'GATEWAY_FAILED_UNCLASSIFIED'
+        err_msg = str(detail.get('error') or '')[:500]
+        sched = bool(sent) and (
+            bool(detail.get('scheduled_task'))
+            or production_muse.detect_scheduled_task_text(err_msg)
+        )
         async with transaction() as db:
             current = await _one(db, 'SELECT status FROM production_muse_task WHERE id=?', (row['id'],))
             if current and current['status'] == 'SUBMITTED':
-                if code == 'LIMIT_REACHED':
-                    await production_muse.record_video_limit(db, row, detail.get('video_limit_reset_at'))
-                await production_muse.mark(db, row['id'], classify_failure(code), gateway_status=status,
-                                            error_code=code, error_message=str(detail.get('error') or '')[:500],
-                                            sent=sent)
+                if code in ('LIMIT_REACHED', 'WEEKLY_VIDEO_LIMIT'):
+                    await production_muse.record_video_limit(
+                        db, row, detail.get('video_limit_reset_at'), code=code)
+                await production_muse.mark(
+                    db, row['id'], classify_failure(code, scheduled_task=sched),
+                    gateway_status=status, error_code=code, error_message=err_msg,
+                    sent=sent, scheduled_task=sched)
         return {**await production_muse.get_by_attempt(attempt_id), 'gateway_reachable': True}
     async with transaction() as db:
         current = await _one(db, 'SELECT status FROM production_muse_task WHERE id=?', (row['id'],))
@@ -308,6 +315,7 @@ async def _ingest(row, client, detail):
                 db, row['id'], output_path=str(target), sha256=probe['sha256'],
                 size_bytes=probe['size_bytes'], probed_duration=probe['duration'],
                 probed_width=probe['width'], probed_height=probe['height'])
+            await production_muse.clear_video_limits(db, row['account_id'])
     except (MuseTaskError, production_assets.OutputError) as exc:
         # A video was produced but is unusable: terminal, and the file is kept for inspection.
         async with transaction() as db:

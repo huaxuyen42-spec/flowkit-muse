@@ -140,6 +140,7 @@ test('labels: ETA, quota and task states', () => {
   assert.equal(muse.museTaskLabel({ status: 'SUBMITTED', gateway_status: 'processing', account: { account_id: 'a', label: 'x@y', sent: true } }), 'Muse đang tạo · x@y')
   assert.equal(muse.museTaskLabel({ status: 'UNKNOWN' }), 'Chưa rõ kết quả')
   assert.equal(muse.museTaskLabel({ status: 'FAILED', error_code: 'QUOTA_EXHAUSTED' }), 'Lỗi QUOTA_EXHAUSTED')
+  assert.equal(muse.museTaskLabel({ status: 'FAILED', error_code: 'WEEKLY_VIDEO_LIMIT' }), 'Hết hạn mức video tuần')
   assert.equal(muse.museTaskLabel(null), null)
 })
 

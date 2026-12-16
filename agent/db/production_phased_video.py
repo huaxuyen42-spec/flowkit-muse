@@ -197,6 +197,7 @@ async def review(batch_id):
                         gateway_task_id=latest_muse['_muse']['gateway_task_id'],
                         error_code=latest_muse['_muse']['error_code'],
                         error_message=latest_muse['_muse']['error_message'],
+                        scheduled_task=bool(latest_muse['_muse'].get('scheduled_task')),
                         account=latest_muse['account']),
                     versions=[{k: v for k, v in version.items() if not k.startswith('_')} for version in versions]))
             from agent.db.production_phased_final import eligibility

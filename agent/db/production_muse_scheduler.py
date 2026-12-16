@@ -138,10 +138,11 @@ async def set_running(batch_id, running):
 
 
 async def unblock_account(account_id):
-    """Operator action after fixing login/proxy/region: back into rotation."""
+    """Operator action after fixing login/proxy/region or confirming weekly video limit reopened."""
     async with transaction() as db:
         await db.execute(f'UPDATE production_muse_account_state SET blocked_reason=NULL,cooldown_until=NULL,'
-                         f'cooldown_reason=NULL,updated_at={_STAMP} WHERE account_id=?', (account_id,))
+                         f'cooldown_reason=NULL,weekly_video_limit_until=NULL,weekly_video_limit_reset_known=0,'
+                         f'updated_at={_STAMP} WHERE account_id=?', (account_id,))
 
 
 # --------------------------------------------------------------------- quota ---
@@ -203,10 +204,21 @@ async def _apply_effects(batch_id):
             if row['status'] == 'COMPLETED':
                 await db.execute(f'UPDATE production_muse_batch_setting SET backoff_step=0,backoff_until=NULL,'
                                  f'updated_at={_STAMP} WHERE batch_id=?', (batch_id,))
+                await production_muse.clear_video_limits(db, row['account_id'])
             else:
                 state_row = await _one(db, 'SELECT * FROM production_muse_account_state WHERE account_id=?',
                                        (row['account_id'],))
                 effect = rules.account_effect(row['error_code'], now, _quota_of(state_row, None))
+                if effect.get('weekly_video_limit_until'):
+                    known = int(bool(effect.get('weekly_video_limit_reset_known')))
+                    await db.execute(f"""INSERT INTO production_muse_account_state
+                        (account_id,label,weekly_video_limit_until,weekly_video_limit_reset_known)
+                        VALUES (?,?,?,?) ON CONFLICT(account_id) DO UPDATE SET
+                        weekly_video_limit_until=max(coalesce(weekly_video_limit_until,''),excluded.weekly_video_limit_until),
+                        weekly_video_limit_reset_known=max(coalesce(weekly_video_limit_reset_known,0),excluded.weekly_video_limit_reset_known),
+                        updated_at={_STAMP}""",
+                        (row['account_id'], row['account_label'],
+                         rules.iso(effect['weekly_video_limit_until']), known))
                 if effect.get('cooldown_until'):
                     await db.execute(f"""INSERT INTO production_muse_account_state (account_id,label,cooldown_until,cooldown_reason)
                         VALUES (?,?,?,?) ON CONFLICT(account_id) DO UPDATE SET
@@ -271,11 +283,20 @@ async def _snapshot(db, batch_id):
                  open_by_account=open_by_account, durations=durations)
 
 
+def _is_video_limit_fail(task):
+    return (task['status'] == 'FAILED'
+            and str(task.get('error_code') or '').upper() in production_muse.VIDEO_LIMIT_CODES)
+
+
 def _retry_status(tasks, setting, now):
     if any(t['status'] in ('PENDING', 'SUBMITTED') for t in tasks):
         return 'open'
     if any(t['status'] == 'COMPLETED' for t in tasks):
         return 'done'
+    if tasks and _is_video_limit_fail(tasks[-1]):
+        # Account-bound video limit: hand off immediately to another eligible account
+        # without waiting retry_interval_seconds or burning the clip's retry budget.
+        return 'waiting'
     # Older scheduler dispatches also set auto_retry, even for the first try.
     # Only an explicitly linked replacement under Auto Retry uses this budget.
     if sum(bool(t['auto_retry'] and t['retry_of_attempt_id']) for t in tasks) >= setting['retry_max_attempts']:
@@ -319,7 +340,9 @@ def _classify_clips(snap, now):
             current = [t for t in tasks if not t['superseded_by_attempt_id']]
             if any(t['status'] == 'UNKNOWN' for t in current):
                 reason = 'unknown'
-            elif any(t['auto_retry'] and t['retry_of_attempt_id'] for t in tasks) and current and current[-1]['status'] == 'FAILED':
+            elif (any(t['auto_retry'] and t['retry_of_attempt_id'] for t in tasks)
+                  and current and current[-1]['status'] == 'FAILED'
+                  and not _is_video_limit_fail(current[-1])):
                 # Turning Auto Retry off must not fall through to the legacy retry rules.
                 reason = 'needs_operator' if current[-1]['error_code'] in rules.NEEDS_OPERATOR_CODES else 'exhausted'
             else:
@@ -331,6 +354,7 @@ def _classify_clips(snap, now):
 
 
 def _account_view(snap, gateway, now):
+    from datetime import timezone
     view = []
     for row in snap['accounts']:
         account_id = row['account_id']
@@ -339,8 +363,16 @@ def _account_view(snap, gateway, now):
         quota = _quota_of(state_row, live)
         cooldown = rules.parse_time(state_row['cooldown_until']) if state_row else None
         limit_until = rules.parse_time(state_row.get('video_limit_until')) if state_row else None
+        weekly_until = rules.parse_time(state_row.get('weekly_video_limit_until')) if state_row else None
+        weekly_known = bool(state_row.get('weekly_video_limit_reset_known')) if state_row else False
+        if (not weekly_until or weekly_until <= now) and live and live.get('video_limit_kind') == 'WEEKLY_VIDEO_LIMIT':
+            gw_ts = live.get('video_limit_until')
+            if isinstance(gw_ts, (int, float)) and gw_ts > now.timestamp():
+                weekly_until = datetime.fromtimestamp(gw_ts, tz=timezone.utc)
+                weekly_known = bool(live.get('video_limit_reset_known'))
         reason = None
         code = None
+        limit_reset_known = None
         if not live:
             code, reason = 'MISSING_IN_GATEWAY', 'Không có trong gateway'
         elif live.get('enabled') is False:
@@ -349,6 +381,11 @@ def _account_view(snap, gateway, now):
             code, reason = 'GATEWAY_ERROR', 'Gateway báo lỗi đăng nhập'
         elif state_row and state_row['blocked_reason']:
             code, reason = 'BLOCKED', state_row['blocked_reason']
+        elif weekly_until and weekly_until > now:
+            code = 'WEEKLY_VIDEO_LIMIT'
+            limit_reset_known = weekly_known
+            reason = ('Hết hạn mức video tuần (chờ mở lại).'
+                      if weekly_known else 'Hết hạn mức video tuần (tạm nghỉ chờ kiểm tra lại).')
         elif limit_until and limit_until > now:
             code, reason = 'LIMIT_REACHED', 'Muse báo chạm giới hạn tạo video theo ngày.'
         elif cooldown and cooldown > now:
@@ -361,12 +398,17 @@ def _account_view(snap, gateway, now):
             else:
                 code, reason = 'QUOTA_EXHAUSTED', 'Hết quota tuần và token bổ sung'
         occupied = bool(snap['open_by_account'].get(account_id)) or bool((live or {}).get('busy'))
+        active_until = (
+            rules.iso(weekly_until) if code == 'WEEKLY_VIDEO_LIMIT'
+            else rules.iso(limit_until) if code == 'LIMIT_REACHED'
+            else (state_row['cooldown_until'] if state_row else None)
+        )
         view.append(dict(id=account_id, label=row['label'] or (live or {}).get('label'),
                          usable=reason is None, reason=reason, block_code=code,
                          can_unblock=rules.can_unblock(code), occupied=occupied, rank=rank,
                          capacity=rules.estimated_capacity(quota), quota=quota,
-                         cooldown_until=rules.iso(limit_until) if code == 'LIMIT_REACHED' else
-                         (state_row['cooldown_until'] if state_row else None),
+                         cooldown_until=active_until,
+                         limit_reset_known=limit_reset_known,
                          last_assigned=rules.parse_time(state_row['last_assigned_at']) if state_row else None,
                          open_tasks=snap['open_by_account'].get(account_id, 0)))
     return view
@@ -410,7 +452,10 @@ async def state(batch_id, client=None):
     if not gateway_ok:
         warnings.append('Gateway Muse không phản hồi.')
     if snap['accounts'] and not slots:
-        warnings.append('Không còn tài khoản Muse nào dùng được.')
+        if all(a['block_code'] in ('WEEKLY_VIDEO_LIMIT', 'LIMIT_REACHED') for a in accounts):
+            warnings.append('Tất cả tài khoản đã chọn đang chạm hạn mức tạo video (tuần/24h); tạm ngừng gửi video mới cho tới khi hạn mức mở lại.')
+        else:
+            warnings.append('Không còn tài khoản Muse nào dùng được.')
     if capacities and None not in capacities and known_capacity < len(waiting):
         warnings.append(f'Quota tuần ước tính còn ~{known_capacity} video, ít hơn {len(waiting)} clip đang chờ.')
     setting = snap['setting']
@@ -473,8 +518,14 @@ async def tick(batch_id, client=None):
                 await db.execute(f'UPDATE production_muse_account_state SET last_assigned_at={_STAMP},'
                                  f'updated_at={_STAMP} WHERE account_id=?', (account_id,))
             try:
-                await generate_clip(batch_id, job_id, clip_id, account_id, client=client,
-                                    auto=bool(setting['retry_enabled'] and snap['tasks_by_clip'][clip_id]))
+                prev_tasks = snap['tasks_by_clip'][clip_id]
+                is_auto = bool(
+                    setting['retry_enabled']
+                    and prev_tasks
+                    and not (_is_video_limit_fail(prev_tasks[-1])
+                             and not any(t['status'] == 'UNKNOWN' and not t['superseded_by_attempt_id'] for t in prev_tasks))
+                )
+                await generate_clip(batch_id, job_id, clip_id, account_id, client=client, auto=is_auto)
                 submitted.append(dict(job_id=job_id, clip_id=clip_id, account_id=account_id))
             except MuseTaskError as exc:
                 if exc.code in ('MUSE_DISABLED_MODE', 'MUSE_GATEWAY_UNAVAILABLE'):
@@ -619,7 +670,7 @@ async def reconcile_unknown(batch_id, job_id, clip_id, note=None):
             if note:
                 message += f': {str(note)[:300]}'
             await db.execute(f"""UPDATE production_muse_task SET status='FAILED',error_code='OPERATOR_CONFIRMED_NO_VIDEO',
-                error_message=?,finished_at=coalesce(finished_at,{_STAMP}),updated_at={_STAMP} WHERE id=?""",
+                scheduled_task=0,error_message=?,finished_at=coalesce(finished_at,{_STAMP}),updated_at={_STAMP} WHERE id=?""",
                 (message, task['id']))
             fresh = await _one(db, 'SELECT * FROM production_muse_task WHERE id=?', (task['id'],))
             await reconcile_terminal_task(db, fresh)

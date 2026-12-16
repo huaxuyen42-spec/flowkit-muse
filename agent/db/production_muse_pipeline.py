@@ -95,9 +95,12 @@ async def generate_clip(batch_id, job_id, clip_id, account_id, prompt=None, clie
         from agent.db.production_muse_image import busy as image_busy
         if account_id in await image_busy(db):
             raise MuseTaskError('Tài khoản đang giữ chỗ tạo ảnh Muse.', 'MUSE_ACCOUNT_BUSY')
-        if await production_muse.video_limit_active(db, account_id):
-            raise MuseTaskError('Tài khoản Muse đang nghỉ do chạm giới hạn tạo video theo ngày.',
-                                'MUSE_VIDEO_LIMIT_ACTIVE')
+        limit_code = await production_muse.video_limit_active(db, account_id)
+        if limit_code:
+            msg = ('Tài khoản Muse đang chạm hạn mức tạo video tuần.'
+                   if limit_code == 'WEEKLY_VIDEO_LIMIT'
+                   else 'Tài khoản Muse đang nghỉ do chạm giới hạn tạo video theo ngày.')
+            raise MuseTaskError(msg, 'MUSE_VIDEO_LIMIT_ACTIVE')
         if job['execution_target'] == 'FINAL' or job.get('final_video_asset_id'):
             raise MuseTaskError('Sản phẩm đã ghép Final; không tạo lại clip.', 'MUSE_FINAL_LOCKED')
         latest = await _latest_muse_task(db, job_id, clip_id)
@@ -285,6 +288,16 @@ async def finalize_task(task_row):
             await db.execute(f"UPDATE production_asset SET status='COMPLETED',local_path=?,metadata=?,updated_at={_STAMP} WHERE id=?",
                              (str(target), metadata, asset['id']))
         elif not (asset.get('local_path') and Path(asset['local_path']).is_file()):
+            return
+        job_row = await _one(db, 'SELECT execution_target, final_video_asset_id FROM production_job WHERE id=?',
+                             (task_row['job_id'],))
+        final_locked = bool(job_row and (job_row['execution_target'] == 'FINAL' or job_row['final_video_asset_id']))
+        selected_other = bool(clip['output_asset_id'] and clip['output_asset_id'] != asset['id'] and clip['status'] == 'COMPLETED')
+        if final_locked or selected_other:
+            # Late-arriving duplicate/historical video: record completed attempt in
+            # history, never set canonical_at, never overwrite selected clip or FINAL job.
+            await db.execute(f"UPDATE production_attempt SET status='COMPLETED',updated_at={_STAMP} WHERE id=?",
+                             (attempt['id'],))
             return
         await db.execute(f"""UPDATE production_attempt
             SET status='COMPLETED',canonical_at=coalesce(canonical_at,{_STAMP}),updated_at={_STAMP} WHERE id=?""",

@@ -14,6 +14,7 @@ export interface MuseAccountView {
   open_tasks: number
   capacity: number | null
   cooldown_until: string | null
+  limit_reset_known?: boolean | null
   last_assigned: string | null
   quota: { weekly_used_pct?: number; weekly_reset?: string; extra_used_pct?: number; extra_left?: string } | null
 }
@@ -46,6 +47,10 @@ export interface MuseSchedulerState {
 export interface MusePoolAccount {
   id: string; label: string | null; enabled?: boolean; ok?: boolean; busy?: boolean; note?: string | null
   essential_ok?: boolean
+  video_limit_kind?: string | null
+  video_limit_until?: number | null
+  video_limit_reset_known?: boolean
+  video_scheduled_task?: boolean
   quota?: MuseAccountView['quota']
 }
 /** Local muse2api gateway process, as the Flow x Muse tab shows it. */
@@ -64,6 +69,7 @@ export interface MuseTask {
   status: 'PENDING' | 'SUBMITTED' | 'UNKNOWN' | 'COMPLETED' | 'FAILED' | string
   gateway_status?: string | null; gateway_task_id?: string | null
   error_code?: string | null; error_message?: string | null
+  scheduled_task?: boolean
   account?: { account_id: string; label: string | null; sent: boolean | null } | null
 }
 
@@ -150,7 +156,9 @@ export function museTaskLabel(task: MuseTask | null | undefined) {
     case 'SUBMITTED': return `${task.gateway_status === 'processing' ? 'Muse đang tạo' : 'Đã xếp hàng'}${by}`
     case 'COMPLETED': return `Xong${by}`
     case 'UNKNOWN': return `Chưa rõ kết quả${by}`
-    case 'FAILED': return `Lỗi${task.error_code ? ` ${task.error_code}` : ''}${by}`
+    case 'FAILED':
+      if (task.error_code === 'WEEKLY_VIDEO_LIMIT') return `Hết hạn mức video tuần${by}`
+      return `Lỗi${task.error_code ? ` ${task.error_code}` : ''}${by}`
     default: return task.status
   }
 }

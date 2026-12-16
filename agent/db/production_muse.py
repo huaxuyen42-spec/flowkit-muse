@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS production_muse_task (
     status TEXT NOT NULL DEFAULT 'PENDING'
         CHECK(status IN ('PENDING','SUBMITTED','UNKNOWN','COMPLETED','FAILED')),
     sent INTEGER,
+    scheduled_task INTEGER NOT NULL DEFAULT 0,
     error_code TEXT,
     error_message TEXT,
     output_path TEXT,
@@ -79,6 +80,8 @@ CREATE TABLE IF NOT EXISTS production_muse_account_state (
     cooldown_until TEXT,
     cooldown_reason TEXT,
     video_limit_until TEXT,
+    weekly_video_limit_until TEXT,
+    weekly_video_limit_reset_known INTEGER NOT NULL DEFAULT 0,
     blocked_reason TEXT,
     quota TEXT CHECK(quota IS NULL OR json_valid(quota)),
     quota_checked_at TEXT,
@@ -90,6 +93,8 @@ CREATE TABLE IF NOT EXISTS production_muse_account_state (
 TASK_COLUMNS = (
     # Set once the scheduler has applied this terminal task's account/batch effect.
     ("effect_applied_at", "TEXT"),
+    # 1 when Muse created a recurring Scheduled Task (e.g. every 3h) for this attempt.
+    ("scheduled_task", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 BATCH_COLUMNS = (
@@ -107,14 +112,29 @@ SETTING_COLUMNS = (
      "INTEGER NOT NULL DEFAULT 30 CHECK(retry_interval_seconds BETWEEN 5 AND 3600)"),
 )
 
-# Gateway error codes (muse2api flowkit-patch) that prove Muse produced nothing:
-# the clip may run again, on another account where the code is account-bound.
+# Gateway error codes (muse2api flowkit-patch) that prove Muse produced nothing
+# immediately: the clip may run again on another eligible account.
 NO_VIDEO_CODES = ('NOT_SENT', 'PROXY', 'AUTH', 'QUOTA_EXHAUSTED', 'LIMIT_REACHED',
-                  'REFUSAL_REGION', 'REFUSAL_POLICY', 'SERVICE_BUSY')
+                  'WEEKLY_VIDEO_LIMIT', 'REFUSAL_REGION', 'REFUSAL_POLICY', 'SERVICE_BUSY')
+VIDEO_LIMIT_CODES = ('LIMIT_REACHED', 'WEEKLY_VIDEO_LIMIT')
 # Codes after which Muse may still deliver a video.
 UNCERTAIN_CODES = ('TIMEOUT', 'UNKNOWN_AFTER_SEND', 'INTERRUPTED')
-# Codes that say "this account cannot take work right now".
-ACCOUNT_CODES = ('AUTH', 'PROXY', 'QUOTA_EXHAUSTED', 'LIMIT_REACHED', 'REFUSAL_REGION')
+# Codes that say "this account cannot take video work right now".
+ACCOUNT_CODES = ('AUTH', 'PROXY', 'QUOTA_EXHAUSTED', 'LIMIT_REACHED', 'WEEKLY_VIDEO_LIMIT', 'REFUSAL_REGION')
+
+_SCHEDULED_TASK_TEXT_RE = re.compile(
+    r"(?:\bview\s+scheduled\s+task\b"
+    r"|\bscheduled\s+task\b[\s\S]{0,160}\b(?:video|limit|giới\s+hạn|chạy\s+lại|tạo\s+lại)\b"
+    r"|\bhẹn\s+(?:tự\s+)?chạy\s+lại\b"
+    r"|\bcứ\s+3\s*giờ\s+thử\s+(?:lại\s+)?một\s+lần\b"
+    r"|\bevery\s+3\s*hours?\b"
+    r"|定时任务|额度恢复后(?:再|自动)?(?:生成|重试))",
+    re.I,
+)
+
+
+def detect_scheduled_task_text(text: str | None) -> bool:
+    return bool(text and _SCHEDULED_TASK_TEXT_RE.search(str(text)))
 
 
 class MuseTaskError(ValueError):
@@ -126,12 +146,18 @@ class MuseTaskError(ValueError):
         self.status = status
 
 
-def classify_failure(error_code):
+def classify_failure(error_code, *, scheduled_task: bool = False):
     """Map a gateway failure to the FlowKit task status.
 
-    Unrecognised codes are UNKNOWN: an unexpected answer is never treated as
-    proof that no video exists."""
+    Confirmed video limits (WEEKLY_VIDEO_LIMIT / LIMIT_REACHED) always become
+    FAILED immediately — even when Muse spawned a background Scheduled Task — so
+    the scheduler can reassign the clip to another eligible account right away.
+    All non-limit uncertain or scheduled post-send outcomes stay UNKNOWN."""
     code = str(error_code or '').upper()
+    if code in VIDEO_LIMIT_CODES:
+        return 'FAILED'
+    if scheduled_task:
+        return 'UNKNOWN'
     return 'FAILED' if code in NO_VIDEO_CODES else 'UNKNOWN'
 
 
@@ -241,6 +267,10 @@ async def migrate(db):
     columns = {row[1] for row in await (await db.execute("PRAGMA table_info(production_muse_account_state)")).fetchall()}
     if 'video_limit_until' not in columns:
         await db.execute('ALTER TABLE production_muse_account_state ADD COLUMN video_limit_until TEXT')
+    if 'weekly_video_limit_until' not in columns:
+        await db.execute('ALTER TABLE production_muse_account_state ADD COLUMN weekly_video_limit_until TEXT')
+    if 'weekly_video_limit_reset_known' not in columns:
+        await db.execute('ALTER TABLE production_muse_account_state ADD COLUMN weekly_video_limit_reset_known INTEGER NOT NULL DEFAULT 0')
     columns = {row[1] for row in await (await db.execute("PRAGMA table_info(production_muse_batch_setting)")).fetchall()}
     for name, ddl in SETTING_COLUMNS:
         if name not in columns:
@@ -254,21 +284,62 @@ _STAMP = "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
 
 
 async def video_limit_active(db, account_id):
+    """Return 'WEEKLY_VIDEO_LIMIT', 'LIMIT_REACHED', or None (truthy iff video-limited)."""
     from agent.services import muse_scheduler as rules
-    state = await _one(db, 'SELECT video_limit_until FROM production_muse_account_state WHERE account_id=?',
-                       (account_id,))
-    until = rules.parse_time(state['video_limit_until']) if state else None
-    return bool(until and until > rules.utcnow())
+    state = await _one(
+        db,
+        'SELECT video_limit_until, weekly_video_limit_until FROM production_muse_account_state WHERE account_id=?',
+        (account_id,),
+    )
+    if not state:
+        return None
+    now = rules.utcnow()
+    wk_until = rules.parse_time(state.get('weekly_video_limit_until'))
+    if wk_until and wk_until > now:
+        return 'WEEKLY_VIDEO_LIMIT'
+    daily_until = rules.parse_time(state.get('video_limit_until'))
+    if daily_until and daily_until > now:
+        return 'LIMIT_REACHED'
+    return None
 
 
-async def record_video_limit(db, row, reported_reset):
+async def record_video_limit(db, row, reported_reset, *, code='LIMIT_REACHED'):
     from agent.services import muse_scheduler as rules
-    effect = rules.account_effect('LIMIT_REACHED', rules.utcnow(), video_limit_reset_at=reported_reset)
-    await db.execute(f'''INSERT INTO production_muse_account_state (account_id,label,video_limit_until)
-        VALUES (?,?,?) ON CONFLICT(account_id) DO UPDATE SET
-        video_limit_until=max(coalesce(video_limit_until,''),excluded.video_limit_until), updated_at={_STAMP}''',
-        (row['account_id'], row['account_label'], rules.iso(effect['cooldown_until'])))
+    code = str(code or 'LIMIT_REACHED').upper()
+    effect = rules.account_effect(code, rules.utcnow(), video_limit_reset_at=reported_reset)
+    if code == 'WEEKLY_VIDEO_LIMIT':
+        until_iso = rules.iso(effect['weekly_video_limit_until'])
+        known = int(bool(effect.get('weekly_video_limit_reset_known')))
+        await db.execute(f'''INSERT INTO production_muse_account_state
+            (account_id,label,weekly_video_limit_until,weekly_video_limit_reset_known)
+            VALUES (?,?,?,?) ON CONFLICT(account_id) DO UPDATE SET
+            weekly_video_limit_until=CASE
+                WHEN excluded.weekly_video_limit_reset_known=1 THEN excluded.weekly_video_limit_until
+                ELSE max(coalesce(weekly_video_limit_until,''),excluded.weekly_video_limit_until)
+            END,
+            weekly_video_limit_reset_known=CASE
+                WHEN excluded.weekly_video_limit_reset_known=1 THEN 1
+                WHEN coalesce(weekly_video_limit_until,'')<=excluded.weekly_video_limit_until THEN excluded.weekly_video_limit_reset_known
+                ELSE coalesce(weekly_video_limit_reset_known,0)
+            END,
+            updated_at={_STAMP}''',
+            (row['account_id'], row['account_label'], until_iso, known))
+    else:
+        await db.execute(f'''INSERT INTO production_muse_account_state (account_id,label,video_limit_until)
+            VALUES (?,?,?) ON CONFLICT(account_id) DO UPDATE SET
+            video_limit_until=max(coalesce(video_limit_until,''),excluded.video_limit_until), updated_at={_STAMP}''',
+            (row['account_id'], row['account_label'], rules.iso(effect['cooldown_until'])))
     await db.execute(f'UPDATE production_muse_task SET effect_applied_at={_STAMP} WHERE id=?', (row['id'],))
+
+
+async def clear_video_limits(db, account_id):
+    """Clear active video limit state once a video task genuinely succeeds on this account."""
+    if not account_id:
+        return
+    await db.execute(f'''UPDATE production_muse_account_state
+        SET video_limit_until=NULL, weekly_video_limit_until=NULL, weekly_video_limit_reset_known=0,
+            updated_at={_STAMP}
+        WHERE account_id=?''', (account_id,))
 
 
 async def create_reservation(db, *, attempt_id, job_id, clip_id, position, prompt, account_id,
@@ -298,16 +369,20 @@ async def attach_gateway_task(db, task_id, gateway_task_id, gateway_status='queu
 
 
 async def mark(db, task_id, status, *, gateway_status=None, error_code=None, error_message=None,
-               sent=None):
+               sent=None, scheduled_task=None):
     terminal = status in ('COMPLETED', 'FAILED', 'UNKNOWN')
     await db.execute(
         f"""UPDATE production_muse_task SET status=?,gateway_status=coalesce(?,gateway_status),
             error_code=coalesce(?,error_code),error_message=coalesce(?,error_message),
             sent=coalesce(?,sent),
+            scheduled_task=CASE WHEN ? IS NULL THEN scheduled_task ELSE ? END,
             finished_at=CASE WHEN ? THEN coalesce(finished_at,{_STAMP}) ELSE finished_at END,
             updated_at={_STAMP} WHERE id=?""",
         (status, gateway_status, error_code, error_message,
-         None if sent is None else int(bool(sent)), int(terminal), task_id))
+         None if sent is None else int(bool(sent)),
+         None if scheduled_task is None else int(bool(scheduled_task)),
+         0 if scheduled_task is None else int(bool(scheduled_task)),
+         int(terminal), task_id))
 
 
 async def save_result(db, task_id, *, output_path, sha256, size_bytes, probed_duration,

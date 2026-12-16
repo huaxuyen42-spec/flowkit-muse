@@ -219,7 +219,9 @@ export function MuseVideoReview({ batchId, orientation, active, onFinalizing }: 
               <strong>{account.label || account.id}</strong></label>
             <small>{view ? (view.usable ? (view.occupied ? 'Đang tạo video' : 'Rảnh') : view.reason) : account.ok === false ? 'Lỗi đăng nhập' : 'Chưa chọn'}</small>
             <small>{quotaLabel(view?.quota ?? account.quota ?? null)}{view?.capacity != null ? ` · ~${view.capacity} video` : ''}</small>
-            {view && !view.usable && view.cooldown_until && <small>Nghỉ đến {new Date(view.cooldown_until).toLocaleString('vi-VN')}</small>}
+            {view && !view.usable && view.cooldown_until && <small>{view.block_code === 'WEEKLY_VIDEO_LIMIT'
+              ? `${view.limit_reset_known ? 'Mở lại lúc' : 'Kiểm tra lại sau'} ${new Date(view.cooldown_until).toLocaleString('vi-VN')}`
+              : `Nghỉ đến ${new Date(view.cooldown_until).toLocaleString('vi-VN')}`}</small>}
             {view && view.can_unblock && <Button size="xs" variant="outline" type="button" onClick={() => void run('Mở khóa', () => museAPI.unblock(account.id), 'Đã đưa tài khoản trở lại vòng chạy.')}>Mở khóa</Button>}
           </li>
         })}</ul>
