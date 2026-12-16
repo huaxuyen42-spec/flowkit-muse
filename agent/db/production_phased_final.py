@@ -28,14 +28,15 @@ async def _hybrid_eligibility(db, job):
     for clip in clips:
         versions = await _versions(db, job, clip)
         chosen = next((v for v in versions if v['asset_id'] == clip['output_asset_id']), None)
+        chosen_ready = chosen if chosen and chosen['status'] == 'READY' else None
         asset = clip.get('output_video')
-        if (any(_unresolved(v, clip) for v in versions)
-                or clip['status'] != 'COMPLETED' or not chosen or chosen['status'] != 'READY'
-                or not chosen['_attempt'].get('canonical_at') or not asset or asset['status'] != 'COMPLETED'
+        if (any(_unresolved(v, clip, chosen=chosen_ready) for v in versions)
+                or clip['status'] != 'COMPLETED' or not chosen_ready
+                or not chosen_ready['_attempt'].get('canonical_at') or not asset or asset['status'] != 'COMPLETED'
                 or asset['job_id'] != job['id']
                 or not (asset.get('local_path') and Path(asset['local_path']).is_file())):
             return False, 'Chưa đủ clip', []
-        snapshot.append(dict(clip_id=clip['id'], position=clip['position'], asset_id=asset['id'], version=chosen['version']))
+        snapshot.append(dict(clip_id=clip['id'], position=clip['position'], asset_id=asset['id'], version=chosen_ready['version']))
     return True, 'Sẵn sàng ghép', snapshot
 
 
@@ -46,7 +47,16 @@ async def eligibility(db, job):
     if job['execution_target'] == 'FINAL' or job.get('final_video_asset_id'):
         return False, {'COMPLETED': 'Đã hoàn thành', 'FAILED': 'Ghép lỗi'}.get(job['status'], 'Đang ghép'), []
     if job['review_mode'] == 'HYBRID':
-        if job['status'] != 'DRAFT' or job.get('archived_at') or await cleanup_pending(db, job['id']):
+        # Stale image-stage FAILED/WAITING_CONNECTION on a job whose image is already
+        # approved and whose clips are all verified local MP4s must not block Final;
+        # only an active image generation, Final lock, archive or cleanup fences it.
+        active_image = any(
+            a['stage'] == 'GENERATING_IMAGE' and a['status'] in ('PENDING', 'PROCESSING')
+            and not a.get('superseded_by_attempt_id')
+            for a in (job.get('attempts') or [])
+        )
+        if (job['status'] in ('COMPLETED', 'FINALIZING') or active_image
+                or job.get('archived_at') or await cleanup_pending(db, job['id'])):
             return False, 'Chưa đủ clip', []
         return await _hybrid_eligibility(db, job)
     if (job['review_mode'] != 'PHASED' or job['execution_target'] != 'CLIPS'

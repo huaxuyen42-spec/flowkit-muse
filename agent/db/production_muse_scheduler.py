@@ -552,7 +552,13 @@ async def start_selected(batch_id, job_ids, client=None):
             if not selected or selected['status'] != 'READY':
                 blocked.append({'job_id': job_id, 'reason': 'Chưa có ảnh dùng được để tạo video.'})
                 continue
-            plans.append((job_id, selected['asset_id'], job.get('approved_image_asset_id') != selected['asset_id']))
+            needs_select = (
+                job.get('approved_image_asset_id') != selected['asset_id']
+                or (job['current_stage'] == 'GENERATING_IMAGE'
+                    and job['status'] in ('FAILED', 'WAITING_CONNECTION')
+                    and job['execution_target'] == 'IMAGE')
+            )
+            plans.append((job_id, selected['asset_id'], needs_select))
     approved, already = [], []
     for job_id, asset_id, needs in plans:
         if not needs:
@@ -572,34 +578,50 @@ async def start_selected(batch_id, job_ids, client=None):
 
 
 async def active_batch_ids():
-    """Batches the background loop owns: running ones, plus any with open tasks."""
+    """Batches the background loop owns: running ones, open tasks, plus any
+    completed Muse task whose asset/clip finalization was interrupted."""
     async with schema._db_lock:
         db = await schema.get_db()
         rows = await _rows(db, """SELECT b.id FROM production_input_batch b
             WHERE b.review_mode='HYBRID' AND b.video_engine='MUSE' AND b.materialized_at IS NOT NULL AND (
               EXISTS (SELECT 1 FROM production_muse_batch_setting s WHERE s.batch_id=b.id AND s.running=1)
               OR EXISTS (SELECT 1 FROM production_muse_task t JOIN production_input_batch_item i ON i.job_id=t.job_id
-                         WHERE i.input_batch_id=b.id AND t.status IN ('PENDING','SUBMITTED')))
+                         WHERE i.input_batch_id=b.id AND t.status IN ('PENDING','SUBMITTED'))
+              OR EXISTS (SELECT 1 FROM production_muse_task t
+                         JOIN production_attempt a ON a.id=t.attempt_id
+                         JOIN production_asset pa ON pa.id=a.output_asset_id
+                         JOIN production_clip c ON c.id=t.clip_id
+                         JOIN production_input_batch_item i ON i.job_id=t.job_id
+                         WHERE i.input_batch_id=b.id AND t.status='COMPLETED'
+                           AND (pa.status<>'COMPLETED' OR a.canonical_at IS NULL
+                                OR c.output_asset_id IS NULL
+                                OR (c.output_asset_id=pa.id AND c.status<>'COMPLETED'))))
             ORDER BY b.id""")
     return [row['id'] for row in rows]
 
 
 async def reconcile_unknown(batch_id, job_id, clip_id, note=None):
     """Operator verified on muse.ai that the UNKNOWN clip produced no usable
-    video: close it as FAILED so the clip may run again (spends quota again)."""
-    from agent.db.production_muse_pipeline import _batch_and_job, _latest_muse_task, reconcile_terminal_task
+    video: close all unsuperseded UNKNOWN tasks on that clip as FAILED so the
+    clip may run again (spends quota again)."""
+    from agent.db.production_muse_pipeline import _batch_and_job, reconcile_terminal_task
     async with transaction() as db:
         await _batch_and_job(db, batch_id, job_id, clip_id)
-        task = await _latest_muse_task(db, job_id, clip_id)
-        if not task or task['status'] != 'UNKNOWN':
+        tasks = await _rows(db, """SELECT t.* FROM production_muse_task t
+            JOIN production_attempt a ON a.id=t.attempt_id
+            WHERE t.job_id=? AND t.clip_id=? AND t.status='UNKNOWN'
+              AND a.superseded_by_attempt_id IS NULL
+            ORDER BY a.attempt_number""", (job_id, clip_id))
+        if not tasks:
             raise MuseTaskError('Clip không có task Muse ở trạng thái UNKNOWN.', 'MUSE_NOT_UNKNOWN')
-        message = f"Người vận hành xác nhận không có video ({task['error_code'] or 'UNKNOWN'})"
-        if note:
-            message += f': {str(note)[:300]}'
-        await db.execute(f"""UPDATE production_muse_task SET status='FAILED',error_code='OPERATOR_CONFIRMED_NO_VIDEO',
-            error_message=?,finished_at=coalesce(finished_at,{_STAMP}),updated_at={_STAMP} WHERE id=?""",
-            (message, task['id']))
-        fresh = await _one(db, 'SELECT * FROM production_muse_task WHERE id=?', (task['id'],))
-        await reconcile_terminal_task(db, fresh)
+        for task in tasks:
+            message = f"Người vận hành xác nhận không có video ({task['error_code'] or 'UNKNOWN'})"
+            if note:
+                message += f': {str(note)[:300]}'
+            await db.execute(f"""UPDATE production_muse_task SET status='FAILED',error_code='OPERATOR_CONFIRMED_NO_VIDEO',
+                error_message=?,finished_at=coalesce(finished_at,{_STAMP}),updated_at={_STAMP} WHERE id=?""",
+                (message, task['id']))
+            fresh = await _one(db, 'SELECT * FROM production_muse_task WHERE id=?', (task['id'],))
+            await reconcile_terminal_task(db, fresh)
     from agent.db.production_phased_video import review
     return await review(batch_id)

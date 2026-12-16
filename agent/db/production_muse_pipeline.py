@@ -98,6 +98,8 @@ async def generate_clip(batch_id, job_id, clip_id, account_id, prompt=None, clie
         if await production_muse.video_limit_active(db, account_id):
             raise MuseTaskError('Tài khoản Muse đang nghỉ do chạm giới hạn tạo video theo ngày.',
                                 'MUSE_VIDEO_LIMIT_ACTIVE')
+        if job['execution_target'] == 'FINAL' or job.get('final_video_asset_id'):
+            raise MuseTaskError('Sản phẩm đã ghép Final; không tạo lại clip.', 'MUSE_FINAL_LOCKED')
         latest = await _latest_muse_task(db, job_id, clip_id)
         if await _one(db, "SELECT 1 FROM production_muse_task WHERE job_id=? AND clip_id=? "
                            "AND status IN ('PENDING','SUBMITTED')", (job_id, clip_id)):
@@ -110,7 +112,15 @@ async def generate_clip(batch_id, job_id, clip_id, account_id, prompt=None, clie
                 retry_of = await retry_source(db, batch_id, clip_id)
             if not retry_of:
                 raise MuseTaskError('Clip không còn đủ điều kiện Auto Retry.', 'MUSE_RETRY_NOT_DUE')
-        elif latest and latest['status'] == 'UNKNOWN':
+        elif await _one(db, """SELECT 1 FROM production_muse_task t
+                JOIN production_attempt a ON a.id=t.attempt_id
+                LEFT JOIN production_attempt chosen ON chosen.clip_id=t.clip_id
+                  AND chosen.stage='GENERATING_CLIPS'
+                  AND chosen.output_asset_id=? AND chosen.status='COMPLETED'
+                WHERE t.job_id=? AND t.clip_id=? AND t.status='UNKNOWN'
+                  AND a.superseded_by_attempt_id IS NULL
+                  AND (chosen.attempt_number IS NULL OR a.attempt_number > chosen.attempt_number)""",
+                (clip['output_asset_id'], job_id, clip_id)):
             raise MuseTaskError('Chờ task Muse hiện tại hoàn tất trước khi tạo phiên bản mới.',
                                 'MUSE_TASK_UNRESOLVED')
         if not job.get('approved_image_asset_id'):
@@ -138,12 +148,14 @@ async def generate_clip(batch_id, job_id, clip_id, account_id, prompt=None, clie
             db, attempt_id=attempt_id, job_id=job_id, clip_id=clip_id, position=clip['position'],
             prompt=effective_prompt, account_id=account['id'], account_label=account.get('label'),
             aspect_ratio=batch['muse_aspect_ratio'], duration_sec=batch['muse_duration_sec'], input_asset_id=source['id'])
-        if retry_of and latest and latest['status'] == 'UNKNOWN':
-            # The old task keeps its real UNKNOWN status (history is never
-            # rewritten), but it stops fencing the clip: the auto retry replaces
-            # it as the version that decides READY and Final eligibility.
-            await db.execute(f"UPDATE production_attempt SET superseded_by_attempt_id=?,updated_at={_STAMP} "
-                             "WHERE id=? AND superseded_by_attempt_id IS NULL", (attempt_id, latest['attempt_id']))
+        if retry_of:
+            # Old UNKNOWN tasks keep their real status (history is never rewritten),
+            # but stop fencing the clip once Auto Retry replaces them.
+            await db.execute(f"""UPDATE production_attempt SET superseded_by_attempt_id=?,updated_at={_STAMP}
+                WHERE job_id=? AND clip_id=? AND stage='GENERATING_CLIPS' AND id<>?
+                  AND superseded_by_attempt_id IS NULL
+                  AND id IN (SELECT attempt_id FROM production_muse_task WHERE clip_id=? AND status='UNKNOWN')""",
+                (attempt_id, job_id, clip_id, attempt_id, clip_id))
         await db.execute(f"UPDATE production_clip SET status='PROCESSING',updated_at={_STAMP} "
                          "WHERE id=? AND output_asset_id IS NULL AND status IN ('PENDING','FAILED')", (clip_id,))
     try:
@@ -151,11 +163,13 @@ async def generate_clip(batch_id, job_id, clip_id, account_id, prompt=None, clie
     except MuseTaskError as exc:
         reason = f'Muse submit bị từ chối: {exc}'
         async with transaction() as db:
-            await db.execute(f"UPDATE production_attempt SET status='FAILED',error=?,updated_at={_STAMP} WHERE id=?",
-                             (reason, attempt_id))
-            await db.execute(f"UPDATE production_asset SET status='FAILED',updated_at={_STAMP} WHERE id=?", (asset_id,))
-            await db.execute(f"UPDATE production_clip SET status='FAILED',error=?,updated_at={_STAMP} "
-                             "WHERE id=? AND output_asset_id IS NULL", (reason, clip_id))
+            saved_task = await _one(db, 'SELECT status FROM production_muse_task WHERE attempt_id=?', (attempt_id,))
+            if not saved_task or saved_task['status'] != 'UNKNOWN':
+                await db.execute(f"UPDATE production_attempt SET status='FAILED',error=?,updated_at={_STAMP} WHERE id=?",
+                                 (reason, attempt_id))
+                await db.execute(f"UPDATE production_asset SET status='FAILED',updated_at={_STAMP} WHERE id=?", (asset_id,))
+                await db.execute(f"UPDATE production_clip SET status='FAILED',error=?,updated_at={_STAMP} "
+                                 "WHERE id=? AND output_asset_id IS NULL", (reason, clip_id))
         raise
     if submitted:
         async with transaction() as db:
@@ -241,36 +255,50 @@ async def finalize_task(task_row):
         if not attempt or not attempt['output_asset_id']:
             return
         asset = await _one(db, 'SELECT * FROM production_asset WHERE id=?', (attempt['output_asset_id'],))
-        if not asset or asset['status'] == 'COMPLETED':
+        if not asset:
             return
-        clip = await _one(db, 'SELECT position FROM production_clip WHERE id=?', (attempt['clip_id'],))
-        staged = Path(task_row['output_path'] or '')
-        if not staged.is_file() or staged.stat().st_size != (task_row['size_bytes'] or -1):
-            raise MuseTaskError('Tệp MP4 đã verify không còn nguyên vẹn; không nhập vào job.',
-                                'MUSE_FINALIZE_SOURCE_MISSING')
-        clips_dir = assets_service.confined(task_row['job_id'], assets_service.job_dir(task_row['job_id']) / 'clips')
-        clips_dir.mkdir(parents=True, exist_ok=True)
-        target = assets_service.confined(task_row['job_id'],
-                                         clips_dir / f"{int(clip['position']):03d}-{asset['id']}.mp4")
-        temp = assets_service.confined(task_row['job_id'], clips_dir / f'{asset["id"]}.part')
-        shutil.copy2(staged, temp)
-        temp.replace(target)
-        digest = hashlib.sha256(target.read_bytes()).hexdigest()
-        if digest != task_row['sha256']:
-            target.unlink(missing_ok=True)
-            raise MuseTaskError('SHA-256 của bản copy không khớp bản đã verify.', 'MUSE_FINALIZE_HASH_MISMATCH')
-        metadata = json.dumps({
-            'provider': 'MUSE', 'gateway_task_id': task_row['gateway_task_id'],
-            'account_id': task_row['account_id'], 'sha256': digest, 'size_bytes': target.stat().st_size,
-            'width': task_row['probed_width'], 'height': task_row['probed_height'],
-            'duration': task_row['probed_duration'], 'content_type': 'video/mp4',
-            'local_verified': True, 'download_status': 'COMPLETED'})
-        await db.execute(f"UPDATE production_asset SET status='COMPLETED',local_path=?,metadata=?,updated_at={_STAMP} WHERE id=?",
-                         (str(target), metadata, asset['id']))
-        await db.execute(f"UPDATE production_attempt SET status='COMPLETED',canonical_at={_STAMP},updated_at={_STAMP} WHERE id=?",
-                         (attempt['id'],))
-        await db.execute(f"UPDATE production_clip SET output_asset_id=?,status='COMPLETED',error=NULL,updated_at={_STAMP} "
-                         "WHERE id=? AND output_asset_id IS NULL", (asset['id'], attempt['clip_id']))
+        clip = await _one(db, 'SELECT position, status, output_asset_id FROM production_clip WHERE id=?', (attempt['clip_id'],))
+        if not clip:
+            return
+        if asset['status'] != 'COMPLETED':
+            staged = Path(task_row['output_path'] or '')
+            if not staged.is_file() or staged.stat().st_size != (task_row['size_bytes'] or -1):
+                raise MuseTaskError('Tệp MP4 đã verify không còn nguyên vẹn; không nhập vào job.',
+                                    'MUSE_FINALIZE_SOURCE_MISSING')
+            clips_dir = assets_service.confined(task_row['job_id'], assets_service.job_dir(task_row['job_id']) / 'clips')
+            clips_dir.mkdir(parents=True, exist_ok=True)
+            target = assets_service.confined(task_row['job_id'],
+                                             clips_dir / f"{int(clip['position']):03d}-{asset['id']}.mp4")
+            temp = assets_service.confined(task_row['job_id'], clips_dir / f'{asset["id"]}.part')
+            shutil.copy2(staged, temp)
+            temp.replace(target)
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+            if digest != task_row['sha256']:
+                target.unlink(missing_ok=True)
+                raise MuseTaskError('SHA-256 của bản copy không khớp bản đã verify.', 'MUSE_FINALIZE_HASH_MISMATCH')
+            metadata = json.dumps({
+                'provider': 'MUSE', 'gateway_task_id': task_row['gateway_task_id'],
+                'account_id': task_row['account_id'], 'sha256': digest, 'size_bytes': target.stat().st_size,
+                'width': task_row['probed_width'], 'height': task_row['probed_height'],
+                'duration': task_row['probed_duration'], 'content_type': 'video/mp4',
+                'local_verified': True, 'download_status': 'COMPLETED'})
+            await db.execute(f"UPDATE production_asset SET status='COMPLETED',local_path=?,metadata=?,updated_at={_STAMP} WHERE id=?",
+                             (str(target), metadata, asset['id']))
+        elif not (asset.get('local_path') and Path(asset['local_path']).is_file()):
+            return
+        await db.execute(f"""UPDATE production_attempt
+            SET status='COMPLETED',canonical_at=coalesce(canonical_at,{_STAMP}),updated_at={_STAMP} WHERE id=?""",
+            (attempt['id'],))
+        await db.execute(f"""UPDATE production_clip SET output_asset_id=?,status='COMPLETED',error=NULL,updated_at={_STAMP}
+            WHERE id=? AND (output_asset_id IS NULL OR (output_asset_id=? AND status<>'COMPLETED'))""",
+            (asset['id'], attempt['clip_id'], asset['id']))
+        # Retire any strictly older unsuperseded UNKNOWN attempts on this clip so
+        # historical unknowns never block Final once a newer canonical MP4 lands.
+        await db.execute(f"""UPDATE production_attempt SET superseded_by_attempt_id=?,updated_at={_STAMP}
+            WHERE job_id=? AND clip_id=? AND stage='GENERATING_CLIPS'
+              AND attempt_number < ? AND superseded_by_attempt_id IS NULL
+              AND id IN (SELECT attempt_id FROM production_muse_task WHERE clip_id=? AND status='UNKNOWN')""",
+            (attempt['id'], task_row['job_id'], attempt['clip_id'], attempt['attempt_number'], attempt['clip_id']))
 
 
 async def poll_batch(batch_id, client=None):

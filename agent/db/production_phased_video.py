@@ -82,13 +82,24 @@ async def _versions(db, job, clip):
     return result
 
 
-def _unresolved(version, clip):
+def _chosen_ready(versions, clip):
+    if not clip.get('output_asset_id'):
+        return None
+    return next((v for v in versions if v['status'] == 'READY' and v['asset_id'] == clip['output_asset_id']), None)
+
+
+def _unresolved(version, clip, *, chosen=None):
     if version['_attempt'].get('superseded_by_attempt_id'):
         return False
-    if _external(version):
-        # A Vids/Muse task is unresolved while submitted/pending or while its
-        # outcome is unknown; only a terminal state frees the clip slot.
-        return _external(version)['status'] in ('PENDING', 'SUBMITTED', 'UNKNOWN')
+    external = _external(version)
+    if external:
+        # Active in-flight tasks always fence the clip. An older historical UNKNOWN
+        # never blocks a strictly newer selected READY version of the same clip.
+        if external['status'] in ('PENDING', 'SUBMITTED'):
+            return True
+        if external['status'] == 'UNKNOWN':
+            return not (chosen and chosen['version'] > version['version'])
+        return False
     req = version['_request'] or {}
     return (req.get('status') in ('PENDING', 'PROCESSING')
             or (version['status'] == 'UNKNOWN' and req.get('id') == clip['current_request_id']))
@@ -96,11 +107,14 @@ def _unresolved(version, clip):
 
 def _blocked(job, clip, versions):
     if job.get('review_mode') == 'HYBRID':
-        # Vids lane (Task 03A): regenerate into new versions is allowed once the
-        # previous task is terminal; only an unresolved task fences the slot.
+        # Vids/Muse lane: regenerate into new versions is allowed once the
+        # previous task is terminal; Final-locked jobs and unresolved tasks fence the slot.
+        if job.get('execution_target') == 'FINAL' or job.get('final_video_asset_id'):
+            return 'Sản phẩm đã ghép Final.'
         if not job.get('approved_image_asset_id'):
             return 'Chưa có ảnh đã chốt; hãy chọn ảnh ở Quản lý ảnh trước.'
-        if any(_unresolved(v, clip) for v in versions):
+        chosen = _chosen_ready(versions, clip)
+        if any(_unresolved(v, clip, chosen=chosen) for v in versions):
             if job.get('video_engine') == 'MUSE':
                 return 'Chờ task Muse hiện tại hoàn tất.'
             return 'Chờ task Google Vids hiện tại hoàn tất.'
@@ -138,12 +152,12 @@ async def review(batch_id):
                 vids_state = None
                 if hybrid:
                     vids_versions = [v for v in versions if _external(v)]
-                    pending = [v for v in vids_versions if _unresolved(v, clip)]
+                    chosen = _chosen_ready(vids_versions, clip)
+                    pending = [v for v in vids_versions if _unresolved(v, clip, chosen=chosen)]
                     if pending:
-                        vids_state = 'GENERATING' if pending[0]['status'] == 'GENERATING' else 'UNKNOWN'
-                        state = 'REGENERATING' if len(vids_versions) > 1 else vids_state
-                    elif clip['output_asset_id'] and any(v['status'] == 'READY' and v['asset_id'] == clip['output_asset_id']
-                                                         for v in vids_versions):
+                        vids_state = 'GENERATING' if any(v['status'] == 'GENERATING' for v in pending) else 'UNKNOWN'
+                        state = 'REGENERATING' if len(vids_versions) > 1 and vids_state == 'GENERATING' else vids_state
+                    elif chosen:
                         state = 'READY'
                     elif vids_versions and all(v['status'] == 'FAILED' for v in vids_versions):
                         vids_state, state = 'FAILED', 'FAILED'

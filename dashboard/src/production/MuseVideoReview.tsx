@@ -252,7 +252,7 @@ export function MuseVideoReview({ batchId, orientation, active, onFinalizing }: 
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
           <Button size="xs" variant="outline" disabled={busy || !!c.block_reason} onClick={() => void regenerate(g, c)}>{c.versions.length ? 'Tạo lại' : 'Tạo ngay'}</Button>
           <Button size="xs" variant="outline" disabled={busy || !!c.block_reason} onClick={() => { setEditPrompt(chosenClipVersion(c)?.prompt || c.prompt || ''); setEditing({ job: g.job_id, clip: c.clip_id }) }}>Sửa prompt &amp; tạo lại</Button>
-          {c.muse?.status === 'UNKNOWN' && <Button size="xs" variant="outline" disabled={busy} onClick={() => { setReconcileNote(''); setReconciling({ job: g.job_id, clip: c.clip_id, name: c.name }) }}>Xác nhận không có video</Button>}
+          {(c.status === 'UNKNOWN' || c.muse?.status === 'UNKNOWN') && <Button size="xs" variant="outline" disabled={busy} onClick={() => { setReconcileNote(''); setReconciling({ job: g.job_id, clip: c.clip_id, name: c.name }) }}>Xác nhận không có video</Button>}
         </div>
         {c.block_reason && <small className="phased-retry-state">{c.block_reason}</small>}
         {c.muse?.status === 'FAILED' && c.muse.error_message && <details><summary>Chi tiết lỗi</summary><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{c.muse.error_code}: {c.muse.error_message}</pre></details>}
