@@ -83,6 +83,9 @@ async def migrate(db):
     if "include_ref_video" not in columns:
         # Default 1 keeps the approved 2-ingredient behaviour for existing batches.
         await db.execute("ALTER TABLE production_input_batch ADD COLUMN include_ref_video INTEGER NOT NULL DEFAULT 1 CHECK(include_ref_video IN (0,1))")
+    for name in ("image_model", "image_thinking", "image_resolution"):
+        if name not in columns:
+            await db.execute(f"ALTER TABLE production_input_batch ADD COLUMN {name} TEXT")
     await db.commit()
 
 
@@ -105,10 +108,21 @@ async def _validate_config(db, values):
             raise InputValidationError('Model ảnh Muse chỉ hỗ trợ lô Flow x Muse.')
         values['flowkit_project_id'] = muse_image.LOCAL_PROJECT_ID
         values['flow_target'] = None
+        values['image_model'] = None
+        values['image_thinking'] = None
+        values['image_resolution'] = None
         await db.execute('INSERT OR IGNORE INTO project(id,name) VALUES (?,?)',
                          (muse_image.LOCAL_PROJECT_ID, 'Muse · dự án nội bộ'))
     elif values.get('image_engine', 'FLOW') != 'FLOW' or values.get('flowkit_project_id') == muse_image.LOCAL_PROJECT_ID:
         raise InputValidationError('Chọn dự án Flow đang hoạt động cho model Flow.')
+    else:
+        from agent.services.flow_batch import normalize_flow_image_config
+        try:
+            m, th, res = normalize_flow_image_config(
+                values.get('image_model'), values.get('image_thinking'), values.get('image_resolution'))
+        except ValueError as exc:
+            raise InputValidationError(str(exc)) from None
+        values['image_model'], values['image_thinking'], values['image_resolution'] = m, th, res
     key = values.get('video_model_key')
     if key == 'macaron_cookie_r2v_8s':
         raise InputValidationError('Omni 1.2 Ingredients 8s is disabled.')
@@ -258,6 +272,9 @@ async def create(body, key):
     # An unset model keeps pre-2B.1 fingerprints byte-identical; a set one changes identity.
     if identity.get("video_model_key") is None:
         identity.pop("video_model_key", None)
+    for field in ("image_model", "image_thinking", "image_resolution"):
+        if identity.get(field) is None:
+            identity.pop(field, None)
     # AUTO keeps pre-phased fingerprints byte-identical; PHASED changes identity.
     if identity.get("review_mode") == "AUTO":
         identity.pop("review_mode", None)
@@ -318,8 +335,10 @@ async def create(body, key):
                     values["orientation"], values["material"], values["image_prompt"], json.dumps(values["clip_prompts"]), int(values["kol_enabled"]),
                     values.get("preset_id"), values.get("preset_name_at_creation"), values.get("video_model_key"), values.get("video_engine", "FLOW"),
                     values.get("vids_profile_id"), values.get("vids_model", "OMNI_1080P"), values.get("vids_aspect_ratio", "9:16"), values.get("vids_duration_sec", 8)))
-                await db.execute("UPDATE production_input_batch SET flow_target=?,review_mode=?,video_prompt_mode=?,image_engine=? WHERE id=?",
-                                 (target_json(values.get("flow_target")), values.get("review_mode") or "AUTO", values["video_prompt_mode"], values['image_engine'], batch_id))
+                await db.execute(
+                    "UPDATE production_input_batch SET flow_target=?,review_mode=?,video_prompt_mode=?,image_engine=?,image_model=?,image_thinking=?,image_resolution=? WHERE id=?",
+                    (target_json(values.get("flow_target")), values.get("review_mode") or "AUTO", values["video_prompt_mode"],
+                     values['image_engine'], values.get('image_model'), values.get('image_thinking'), values.get('image_resolution'), batch_id))
                 if values.get("video_engine") == "MUSE":
                     await db.execute("UPDATE production_input_batch SET muse_aspect_ratio=?,muse_duration_sec=? WHERE id=?",
                                      (values["muse_aspect_ratio"], values["muse_duration_sec"], batch_id))
@@ -370,13 +389,22 @@ async def update(batch_id, body):
                 raise InputValidationError("The input batch changed; reload before saving.", 409)
             merged = dict(row)
             merged.update(values)
+            if 'image_model' in values and values['image_model'] != row.get('image_model'):
+                if 'image_thinking' not in values:
+                    merged['image_thinking'] = None
+                if 'image_resolution' not in values:
+                    merged['image_resolution'] = None
             if merged['review_mode'] == 'HYBRID' and merged['video_engine'] == 'MUSE':
                 values['material'] = merged['material'] = 'realistic'
             if "clip_prompts" in merged and not isinstance(merged["clip_prompts"], list):
                 merged["clip_prompts"] = json.loads(merged["clip_prompts"])
             await _validate_config(db, merged)
             if merged['image_engine'] == 'MUSE':
-                values.update(flowkit_project_id=merged['flowkit_project_id'], flow_target=None)
+                values.update(flowkit_project_id=merged['flowkit_project_id'], flow_target=None,
+                              image_model=None, image_thinking=None, image_resolution=None)
+            elif any(k in values for k in ('image_engine', 'image_model', 'image_thinking', 'image_resolution')):
+                values.update(image_model=merged.get('image_model'), image_thinking=merged.get('image_thinking'),
+                              image_resolution=merged.get('image_resolution'))
             if not values:
                 raise InputValidationError("Provide at least one field to update.")
             stored = {k: (target_json(v) if k == "flow_target" else json.dumps(v) if k == "clip_prompts" else int(v) if k == "kol_enabled" else v) for k, v in values.items()}
@@ -642,8 +670,10 @@ async def materialize(batch_id, key):
                     VALUES (?,?,?,?,?,?,?,?,?,?)""",
                     (job_id, name, batch["flowkit_project_id"], batch["orientation"], batch["material"], batch["image_prompt"],
                      batch.get("preset_id"), batch.get("preset_name_at_creation"), batch.get("video_model_key"), batch.get("video_engine", "FLOW")))
-                await db.execute("UPDATE production_job SET flow_target=?,review_mode=?,video_prompt_mode=? WHERE id=?",
-                                 (target_json(bound), batch.get("review_mode") or "AUTO", batch["video_prompt_mode"], job_id))
+                await db.execute(
+                    "UPDATE production_job SET flow_target=?,review_mode=?,video_prompt_mode=?,image_model=?,image_thinking=?,image_resolution=? WHERE id=?",
+                    (target_json(bound), batch.get("review_mode") or "AUTO", batch["video_prompt_mode"],
+                     batch.get("image_model"), batch.get("image_thinking"), batch.get("image_resolution"), job_id))
                 if batch["video_prompt_mode"] == "COMMON":
                     await db.executemany("INSERT INTO production_clip (id,job_id,position,prompt) VALUES (?,?,?,?)",
                         [(str(uuid4()), job_id, p, prompt) for p, prompt in enumerate(batch["clip_prompts"], 1)])

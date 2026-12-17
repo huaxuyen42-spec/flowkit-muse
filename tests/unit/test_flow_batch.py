@@ -315,13 +315,18 @@ class TestResolvers:
 
     def test_nicknames_resolve_to_wire_names(self):
         assert fb.resolve_image_model("NANO_BANANA_PRO") == "GEM_PIX_2"
-        assert fb.resolve_image_model("NANO_BANANA_2") == "NARWHAL"
+        assert fb.resolve_image_model("NANO_BANANA_2") == "BELUGA"
+        assert fb.resolve_image_model("NANO_BANANA_2_1") == "BELUGA"
+        assert fb.resolve_image_model("NANO_BANANA_3") == "BELUGA_THINKING_MED"
+        assert fb.resolve_image_model("NANO_BANANA_2_LITE") == "HARBOR_SEAL"
 
     def test_a_wire_name_passes_through(self):
         assert fb.resolve_image_model("NARWHAL") == "NARWHAL"
 
-    def test_an_unknown_image_model_coerces_to_the_default(self):
-        assert fb.resolve_image_model("SOMETHING_ELSE") == fb.IMAGE_MODEL
+    def test_an_unknown_image_model_raises_rather_than_silently_defaulting(self):
+        assert fb.resolve_image_model(None) == fb.IMAGE_MODEL
+        with pytest.raises(ValueError, match="Unsupported Flow image model"):
+            fb.resolve_image_model("SOMETHING_ELSE")
 
     @pytest.mark.parametrize("legacy,expected", [
         ("veo_3_1_i2v_s_fast_ultra_relaxed", "veo_3_1_i2v_s_fast_ultra"),

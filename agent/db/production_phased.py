@@ -229,9 +229,16 @@ async def _image_versions(db, job):
                 'RECEIPT_UNCONFIRMED': 'Chưa xác nhận được task Muse. Không tự gửi lại.',
             }.get((task or {}).get('error_code'))
         review = reviews.get(attempt["output_asset_id"])
+        has_attempt_img_cfg = bool(attempt.get('image_model') or (req and req.get('image_model')))
+        ver_img_model = attempt.get('image_model') or (req.get('image_model') if req else None) or job.get('image_model')
+        ver_img_thinking = (attempt.get('image_thinking') or (req.get('image_thinking') if req else None)) if has_attempt_img_cfg else job.get('image_thinking')
+        ver_img_res = (attempt.get('image_resolution') or (req.get('image_resolution') if req else None)) if has_attempt_img_cfg else job.get('image_resolution')
         versions.append({
             "asset_id": attempt["output_asset_id"], "version": attempt["attempt_number"], "status": status,
-            'image_engine': engine, 'aspect_warning': bool(local and asset['metadata'].get('aspect_warning')),
+            'image_engine': engine,
+            'image_model': ver_img_model, 'image_thinking': ver_img_thinking, 'image_resolution': ver_img_res,
+            'config_warning': asset['metadata'].get('config_warning') if asset else None,
+            'aspect_warning': bool(local and asset['metadata'].get('aspect_warning')),
             'history_only': bool(local and asset['metadata'].get('history_only')),
             "decision": "APPROVED" if job.get("approved_image_asset_id") == attempt["output_asset_id"]
                         else review["decision"] if review else "PENDING",
@@ -433,6 +440,8 @@ async def _review_item(db, item, job):
         "ref_asset_url": f"/api/production/input-assets/{item['ref_asset_id']}/file" if item.get("ref_asset_id") else None,
         "job_id": job["id"], "name": job["name"], "job_status": job["status"], "error": error,
         "image_prompt": job["image_prompt"], "image_state": state,
+        "image_model": job.get("image_model"), "image_thinking": job.get("image_thinking"),
+        "image_resolution": job.get("image_resolution"),
         "selected_asset_id": selected["asset_id"] if selected else None, "selection": selection,
         "current_asset_id": versions[-1]["asset_id"] if versions else None,
         "ready_for_video": video_block is None, "video_block_reason": video_block,
@@ -769,8 +778,12 @@ async def close_terminal_image_attempts(db, job):
             await _update(db, "production_attempt", attempt["id"], status="COMPLETED", error=None)
 
 
-async def regenerate_image(batch_id, job_id, expected_asset_id, image_prompt=None, auto=False, *, accept_unknown=False):
-    """Queue exactly one new image version for one job; older versions stay untouched."""
+async def regenerate_image(batch_id, job_id, expected_asset_id, image_prompt=None, auto=False, *,
+                           accept_unknown=False, image_model=None, image_thinking=None, image_resolution=None):
+    """Queue exactly one new image version for one job; older versions stay untouched.
+
+    Per-image `image_model` / `image_thinking` / `image_resolution` apply ONLY to
+    this attempt/request and never mutate the job, batch, or any other image."""
     async with transaction() as db:
         item, job = await _phased_job(db, batch_id, job_id)
         if item is None:
@@ -839,17 +852,41 @@ async def regenerate_image(batch_id, job_id, expected_asset_id, image_prompt=Non
             for sid in scenes - {None}:
                 await _update(db, "scene", sid, prompt=prompt, image_prompt=scene_prompt)
         await _update(db, "production_job", job_id, image_prompt=prompt, approved_image_asset_id=None)
+        # Resolve per-attempt Flow image config (override applies ONLY to this attempt/request).
+        from agent.services.flow_batch import normalize_flow_image_config
+        eff_model = image_model if image_model is not None else job.get("image_model")
+        if image_model is not None and image_model != job.get("image_model"):
+            eff_thinking = image_thinking
+            eff_resolution = image_resolution
+        else:
+            eff_thinking = image_thinking if image_thinking is not None else job.get("image_thinking")
+            eff_resolution = image_resolution if image_resolution is not None else job.get("image_resolution")
+        try:
+            eff_model, eff_thinking, eff_resolution = normalize_flow_image_config(
+                eff_model, eff_thinking, eff_resolution)
+        except ValueError as exc:
+            raise PhasedError(str(exc), 422) from None
         # REGENERATE_IMAGE always dispatches; GENERATE_IMAGE would be skipped once the scene has an image.
         from agent.db.production import image_scene_id
         rid = await crud.insert_request(db, "REGENERATE_IMAGE", orientation=job["orientation"],
                                         scene_id=image_scene_id(job),
                                         project_id=job["flowkit_project_id"], video_id=job["flowkit_video_id"])
+        if eff_model is not None:
+            await db.execute(
+                "UPDATE request SET image_model=?,image_thinking=?,image_resolution=? WHERE id=?",
+                (eff_model, eff_thinking, eff_resolution, rid),
+            )
         asset_id = await _insert_asset(db, job_id, ProductionAssetCreate(kind="GENERATED_IMAGE"))
         # Exempt the new row from the unique active slot only until the old rows
         # point to it; their status and request evidence remain intact.
         attempt_id = await _new_attempt(db, job_id, "GENERATING_IMAGE", request_id=rid,
                                          output_asset_id=asset_id, auto=auto, flow_target=target,
                                          independent=bool(unresolved))
+        if eff_model is not None:
+            await db.execute(
+                "UPDATE production_attempt SET image_model=?,image_thinking=?,image_resolution=? WHERE id=?",
+                (eff_model, eff_thinking, eff_resolution, attempt_id),
+            )
         if unresolved:
             marker = 'AUTO_UNKNOWN_SUPERSEDED' if auto else 'MANUAL_UNKNOWN_SUPERSEDED'
             for entry in unresolved:

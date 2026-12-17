@@ -774,7 +774,9 @@ class FlowClient:
                                aspect_ratio: str = "IMAGE_ASPECT_RATIO_PORTRAIT",
                                user_paygate_tier: str = "PAYGATE_TIER_TWO",
                                character_media_ids: list[str] = None,
-                               image_model: str = None) -> dict:
+                               image_model: str = None,
+                               image_thinking: str = None,
+                               image_resolution: str = None) -> dict:
         """Generate image(s).
 
         ``character_media_ids`` are attached as reference images, which is what
@@ -795,7 +797,10 @@ class FlowClient:
             model = self._batch_image_model(image_model)
             refs = list(character_media_ids or []) or None
             if use_async:
-                return await self._generate_images_async(prompt, pid, aspect_ratio, model, refs)
+                return await self._generate_images_async(
+                    prompt, pid, aspect_ratio, model, refs,
+                    image_thinking=image_thinking, image_resolution=image_resolution,
+                )
             freq = fb.image_request(
                 prompt, pid, count=1, aspect=aspect_ratio,
                 model=model, ref_media_ids=refs,
@@ -819,7 +824,7 @@ class FlowClient:
                     raise fb.FlowBatchError(f"{code}: {e}") from e
                 raise
         except Exception as e:
-            _log_image_response(stage, result, raw)
+            _log_image_response(stage, result, raw, exc=e)
             return _batch_error(e)
 
         images = fb.read_images(payload)
@@ -843,7 +848,9 @@ class FlowClient:
 
     async def _generate_images_async(self, prompt: str, project_id: str,
                                      aspect_ratio: str, model: str,
-                                     ref_media_ids: list[str] | None) -> dict:
+                                     ref_media_ids: list[str] | None,
+                                     image_thinking: str | None = None,
+                                     image_resolution: str | None = None) -> dict:
         """Submit image generation via `Z9cAtf`, poll via `iFxMud`, resolve CDN URL via `as29s`."""
         raw = ""
         result = {}
@@ -852,6 +859,7 @@ class FlowClient:
             freq = fb.image_async_request(
                 prompt, project_id, count=1, aspect=aspect_ratio,
                 model=model, ref_media_ids=ref_media_ids,
+                thinking_level=image_thinking, resolution=image_resolution,
             )
             stage = "transport"
             result = await self.batch_rpc(fb.RPC_GEN_IMAGE_ASYNC, freq, fb.CAPTCHA_IMAGE)
@@ -875,7 +883,7 @@ class FlowClient:
                 return {"status": 502, "error": f"{code}: Image generation returned no media id"
                         if code else "Image generation returned no media id"}
         except Exception as e:
-            _log_image_response(stage, result, raw)
+            _log_image_response(stage, result, raw, exc=e)
             return _batch_error(e)
 
         # Poll `iFxMud` until every submitted media_id finishes or fails.
@@ -907,16 +915,29 @@ class FlowClient:
                     return {"status": 502, "error": f"operation failed: {err}"}
                 if entry["done"] and mid in pending_ids:
                     url = entry.get("url") or ""
-                    if fb.MEDIA_HOST + "/image/" not in url:
+                    actual = dict(entry.get("actual") or {})
+                    if fb.MEDIA_HOST + "/image/" not in url or (
+                        (image_thinking or image_resolution)
+                        and ("image_thinking" not in actual or "image_resolution" not in actual)
+                    ):
                         try:
                             urls = await self._batch_media_urls(mid)
                             if urls.image:
                                 url = urls.image
+                            if urls.actual:
+                                actual.update(urls.actual)
                         except Exception as exc:
                             logger.warning("Failed to resolve signed image URL via %s for %s: %s",
                                            fb.RPC_MEDIA, mid[:12], type(exc).__name__)
                     if url:
-                        completed[mid] = fb.GeneratedImage(media_id=mid, url=url)
+                        warning = fb.detect_image_downgrade(model, image_thinking, image_resolution, actual)
+                        if warning:
+                            logger.warning("Flow image config downgraded for %s: %s (actual=%s)",
+                                           mid[:12], warning, actual)
+                        completed[mid] = fb.GeneratedImage(
+                            media_id=mid, url=url,
+                            actual=actual or None, config_warning=warning,
+                        )
                         pending_ids.remove(mid)
 
         if not completed:
@@ -1720,27 +1741,41 @@ def _batch_error(exc: Exception) -> dict:
     return {"status": 502, "error": f"{type(exc).__name__}: {exc}"}
 
 
-def _log_image_response(stage: str, result: dict, raw: str) -> None:
+def _log_image_response(stage: str, result: dict, raw: str, exc: Exception | None = None) -> None:
     # Correlate with ext/callback without logging Flow payloads or signed URLs.
     if not isinstance(result, dict):
         result = {}
     response_id = result.get("id")
     status = result.get("status")
+    public_error = _public_error_code(raw)
+    rpc_error = None
+    if isinstance(exc, fb.RpcError):
+        rpc_error = repr(exc.detail)[:120]
+    elif exc is not None:
+        cause = exc.__cause__
+        if isinstance(cause, fb.RpcError):
+            rpc_error = repr(cause.detail)[:120]
+        else:
+            rpc_error = type(exc).__name__
     logger.warning(
-        "Flow image result missing: stage=%s callback=%s status=%s response_chars=%d",
+        "Flow image result missing: stage=%s callback=%s status=%s response_chars=%d public_error=%s rpc_error=%s",
         stage,
         response_id[:8] if isinstance(response_id, str) and FlowClient._UUID_RE.fullmatch(response_id) else "none",
         status if type(status) is int and 100 <= status <= 599 else None,
         len(raw) if isinstance(raw, str) else 0,
+        public_error or "none",
+        rpc_error or "none",
     )
 
 
 def _as_media_record(image: "fb.GeneratedImage") -> dict:
     """One generated image, in the REST response's `media[]` shape."""
-    return {
-        "name": image.media_id,
-        "image": {"generatedImage": {"mediaId": image.media_id, "fifeUrl": image.url}},
-    }
+    generated: dict = {"mediaId": image.media_id, "fifeUrl": image.url}
+    if image.actual:
+        generated["actualConfig"] = image.actual
+    if image.config_warning:
+        generated["configWarning"] = image.config_warning
+    return {"name": image.media_id, "image": {"generatedImage": generated}}
 
 
 def _as_pending_operation(operation_id: str, error: str | None = None,

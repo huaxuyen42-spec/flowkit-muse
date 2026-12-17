@@ -35,6 +35,9 @@ VidsModel = Literal["OMNI_1080P", "OMNI_720P"]
 VidsAspectRatio = Literal["9:16", "16:9"]
 VidsDuration = Literal[8, 10]
 MuseAspectRatio = Literal["9:16", "16:9"]
+FlowImageModel = Literal["NANO_BANANA_3", "NANO_BANANA_2_1", "NANO_BANANA_2_LITE", "NANO_BANANA_PRO"]
+FlowImageThinking = Literal["LOW", "MEDIUM", "HIGH"]
+FlowImageResolution = Literal["1K", "2K"]
 
 
 def json_prompts_allowed(review_mode, video_engine):
@@ -112,6 +115,9 @@ class ProductionInputBatchCreate(FlowBoundInput):
     material: str = Field(default="realistic", pattern=r"^[a-z0-9][a-z0-9_]{1,63}$")
     image_prompt: NonEmptyText
     image_engine: Literal['FLOW', 'MUSE'] = 'FLOW'
+    image_model: FlowImageModel | None = None
+    image_thinking: FlowImageThinking | None = None
+    image_resolution: FlowImageResolution | None = None
     clip_prompts: list[NonEmptyText] = Field(default_factory=list, max_length=5)
     video_prompt_mode: VideoPromptMode = "COMMON"
     kol_enabled: bool = False
@@ -154,6 +160,9 @@ class ProductionInputBatchUpdate(FlowBoundInput):
     material: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9_]{1,63}$")
     image_prompt: NonEmptyText | None = None
     image_engine: Literal['FLOW', 'MUSE'] | None = None
+    image_model: FlowImageModel | None = None
+    image_thinking: FlowImageThinking | None = None
+    image_resolution: FlowImageResolution | None = None
     clip_prompts: list[NonEmptyText] | None = Field(default=None, max_length=5)
     video_prompt_mode: VideoPromptMode | None = None
     kol_enabled: bool | None = None
@@ -265,6 +274,9 @@ class PhasedImageRegenerate(ProductionInput):
     expected_asset_id: UUID | None = None
     image_prompt: Annotated[str, StringConstraints(strip_whitespace=True, max_length=8000)] | None = None
     accept_unknown: bool = False
+    image_model: FlowImageModel | None = None
+    image_thinking: FlowImageThinking | None = None
+    image_resolution: FlowImageResolution | None = None
 
 
 class PhasedAutoRetryConfig(ProductionInput):
@@ -380,6 +392,9 @@ class ProductionPresetCreate(ProductionInput):
     clip_count: int = Field(ge=1, le=5)
     clip_prompts: list[str] = Field(min_length=1, max_length=5)
     kol_enabled: bool = False
+    image_model: FlowImageModel | None = None
+    image_thinking: FlowImageThinking | None = None
+    image_resolution: FlowImageResolution | None = None
     video_model_key: VideoModelKey | None = None
     vids_model: VidsModel | None = None
     vids_aspect_ratio: VidsAspectRatio | None = None
@@ -414,6 +429,9 @@ class ProductionPresetUpdate(ProductionInput):
     clip_count: int | None = Field(default=None, ge=1, le=5)
     clip_prompts: list[str] | None = Field(default=None, min_length=1, max_length=5)
     kol_enabled: bool | None = None
+    image_model: FlowImageModel | None = None
+    image_thinking: FlowImageThinking | None = None
+    image_resolution: FlowImageResolution | None = None
     video_model_key: VideoModelKey | None = None
     vids_model: VidsModel | None = None
     vids_aspect_ratio: VidsAspectRatio | None = None

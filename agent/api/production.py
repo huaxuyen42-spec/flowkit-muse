@@ -1185,7 +1185,8 @@ async def phased_regenerate_image(batch_id: UUID, job_id: UUID, body: PhasedImag
     try:
         result = await production_phased.regenerate_image(
             str(batch_id), str(job_id), str(body.expected_asset_id) if body.expected_asset_id else None, body.image_prompt,
-            accept_unknown=body.accept_unknown)
+            accept_unknown=body.accept_unknown,
+            image_model=body.image_model, image_thinking=body.image_thinking, image_resolution=body.image_resolution)
     except production_phased.PhasedError as exc:
         raise _input_error(exc) from None
     if not result:

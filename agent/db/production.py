@@ -143,9 +143,13 @@ async def migrate(db):
         await db.execute("ALTER TABLE production_job ADD COLUMN image_scene_id TEXT REFERENCES scene(id)")
     if "video_engine" not in columns:
         await db.execute("ALTER TABLE production_job ADD COLUMN video_engine TEXT NOT NULL DEFAULT 'FLOW' CHECK(video_engine IN ('FLOW','GOOGLE_VIDS','MUSE'))")
+    for name in ("image_model", "image_thinking", "image_resolution"):
+        if name not in columns:
+            await db.execute(f"ALTER TABLE production_job ADD COLUMN {name} TEXT")
     attempt_columns = {row[1] for row in await (await db.execute("PRAGMA table_info(production_attempt)")).fetchall()}
     if attempt_columns:
-        for name in ("operation_started_at", "stalled_at", "stall_reason", "canonical_at", "superseded_by_attempt_id"):
+        for name in ("operation_started_at", "stalled_at", "stall_reason", "canonical_at", "superseded_by_attempt_id",
+                     "image_model", "image_thinking", "image_resolution"):
             if name not in attempt_columns:
                 await db.execute(f"ALTER TABLE production_attempt ADD COLUMN {name} TEXT")
     await db.execute("CREATE INDEX IF NOT EXISTS production_job_archived ON production_job(archived_at, created_at, id)")

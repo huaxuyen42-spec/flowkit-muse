@@ -28,6 +28,7 @@ import { HybridVidsSection } from './HybridVidsSection'
 import { HybridLabControl } from './HybridLabControl'
 import { VidsAccountsPanel, type VidsAccountsHandle } from './VidsAccountsPanel'
 import { workspaceTabs, workspaceTab, PhasedFinalLibrary, type WorkspaceTab } from './phasedWorkspace'
+import { defaultFlowImageConfig, FlowImageModelFields } from './FlowImageModelFields'
 import './phasedWorkspace.css'
 import './autoBatch.css'
 
@@ -276,7 +277,8 @@ export function AutoBatchPage({ mode = 'AUTO' }: { mode?: BatchPageMode } = {}) 
     if (draft.kol_enabled && !kolFile) { setPresetError('Để lưu KOL thành preset mới, hãy chọn lại tệp KOL để tạo quyền sở hữu độc lập.'); return }
     setBusy(true); setPresetError(''); setSuccess('')
     try {
-      let created = await presetAPI.create({ name, description: '', orientation: draft.orientation, material: draft.material, image_prompt: draft.image_prompt, clip_prompts: [...draft.clip_prompts], kol_enabled: false, video_model_key: draft.video_model_key, vids_model: draft.vids_model, vids_aspect_ratio: draft.vids_aspect_ratio, vids_duration_sec: draft.vids_duration_sec })
+      const presetImgCfg = draft.image_engine === 'MUSE' ? {} : { image_model: draft.image_model ?? null, image_thinking: draft.image_thinking ?? null, image_resolution: draft.image_resolution ?? null }
+      let created = await presetAPI.create({ name, description: '', orientation: draft.orientation, material: draft.material || 'realistic', image_prompt: draft.image_prompt, clip_prompts: [...draft.clip_prompts], kol_enabled: false, ...presetImgCfg, video_model_key: draft.video_model_key, vids_model: draft.vids_model, vids_aspect_ratio: draft.vids_aspect_ratio, vids_duration_sec: draft.vids_duration_sec })
       if (draft.kol_enabled) {
         if (kolFile) created = await presetAPI.uploadKol(created.id, kolFile)
         else if (draft.applied_preset?.kol_asset) throw new Error('Để lưu KOL thành preset mới, hãy chọn lại tệp KOL; dữ liệu preset hiện tại không được chia sẻ quyền sở hữu.')
@@ -292,7 +294,8 @@ export function AutoBatchPage({ mode = 'AUTO' }: { mode?: BatchPageMode } = {}) 
     setBusy(true); setPresetError(''); setSuccess('')
     try {
       const live = await presetAPI.get(applied.preset_id)
-      let changed = await presetAPI.update(live, { name: live.name, description: live.description || '', orientation: draft.orientation, material: draft.material, image_prompt: draft.image_prompt, clip_prompts: [...draft.clip_prompts], kol_enabled: draft.kol_enabled && Boolean(live.kol_asset), video_model_key: draft.video_model_key, vids_model: draft.vids_model, vids_aspect_ratio: draft.vids_aspect_ratio, vids_duration_sec: draft.vids_duration_sec })
+      const presetImgCfg = draft.image_engine === 'MUSE' ? {} : { image_model: draft.image_model ?? null, image_thinking: draft.image_thinking ?? null, image_resolution: draft.image_resolution ?? null }
+      let changed = await presetAPI.update(live, { name: live.name, description: live.description || '', orientation: draft.orientation, material: draft.material || 'realistic', image_prompt: draft.image_prompt, clip_prompts: [...draft.clip_prompts], kol_enabled: draft.kol_enabled && Boolean(live.kol_asset), ...presetImgCfg, video_model_key: draft.video_model_key, vids_model: draft.vids_model, vids_aspect_ratio: draft.vids_aspect_ratio, vids_duration_sec: draft.vids_duration_sec })
       if (draft.kol_enabled && kolFile) changed = await presetAPI.uploadKol(changed.id, kolFile)
       if (!draft.kol_enabled && changed.kol_asset) changed = await presetAPI.removeKol(changed.id)
       setPresets(current => current.map(p => p.id === changed.id ? changed : p))
@@ -438,6 +441,7 @@ export function AutoBatchPage({ mode = 'AUTO' }: { mode?: BatchPageMode } = {}) 
         if (!plan || !editInfo || JSON.stringify(draft) !== JSON.stringify(review.after)) { setReviewError('Nội dung đã thay đổi. Hủy và kiểm tra lại.'); return }
         const value = await fetchAPI<DraftEdit>(`/api/production/input-batches/${plan.id}/draft-edit`, {
           method: 'PATCH', body: JSON.stringify({ ...inputBatchAPI.toDraft(review.after as ProductionInputBatch),
+            ...(review.after.image_engine === 'MUSE' ? { flowkit_project_id: null, flow_target: null, image_model: null, image_thinking: null, image_resolution: null } : {}),
             ...videoPromptBody(review.after),
             expected_revision: editInfo.revision, preset_id: review.after.applied_preset?.preset_id || null,
             preset_name_at_creation: review.after.applied_preset?.preset_name_at_creation || null }),
@@ -547,9 +551,12 @@ export function AutoBatchPage({ mode = 'AUTO' }: { mode?: BatchPageMode } = {}) 
     </section>}
         <div className="production-grid">{draft.image_engine !== 'MUSE' && <FlowProjectSelect onPending={setBusy} projects={projects} value={draft.flowkit_project_id} binding={draft.flow_target} disabled={busy || readOnly} onProject={p => setProjects(current => [...current.filter(item => item.id !== p.id), p])} onChange={(id, binding) => setDraft(current => ({ ...current, flowkit_project_id: id, flow_target: binding }))} />}
         <label>Khung hình<select disabled={busy || readOnly} value={draft.orientation} onChange={e => update('orientation', e.target.value)}><option value="HORIZONTAL">Ngang (16:9)</option><option value="VERTICAL">Dọc (9:16)</option></select></label>
-        {muse ? <label>Model tạo ảnh<select value={draft.image_engine ?? 'FLOW'} disabled={busy || readOnly} onChange={e => setDraft(current => ({ ...current, image_engine: e.target.value === 'MUSE' ? 'MUSE' : 'FLOW', flowkit_project_id: '', flow_target: null }))}>
+        {muse ? <label>Engine tạo ảnh<select value={draft.image_engine ?? 'FLOW'} disabled={busy || readOnly} onChange={e => setDraft(current => (e.target.value === 'MUSE'
+          ? { ...current, image_engine: 'MUSE', flowkit_project_id: '', flow_target: null, image_model: null, image_thinking: null, image_resolution: null }
+          : { ...current, image_engine: 'FLOW', flowkit_project_id: '', flow_target: null, ...(current.image_model ? {} : defaultFlowImageConfig()) }))}>
           <option value="FLOW">Flow</option><option value="MUSE" disabled={!museImagesEnabled}>{museImagesEnabled ? 'Muse' : 'Muse (chưa bật)'}</option>
-        </select></label> : <label>Phong cách<select required disabled={busy || readOnly} value={draft.material} onChange={e => update('material', e.target.value)}>{materials.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</select></label>}
+        </select></label> : mode === 'PHASED' ? null : <label>Phong cách<select required disabled={busy || readOnly} value={draft.material} onChange={e => update('material', e.target.value)}>{materials.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</select></label>}
+        {((muse && draft.image_engine !== 'MUSE') || mode === 'PHASED') && <FlowImageModelFields value={draft} disabled={busy || readOnly} allowLegacyUnset={!!plan && !draft.image_model} onChange={patch => setDraft(current => ({ ...current, ...patch }))} />}
         {/* Hybrid clips are Google Vids: the Flow video model is hidden and the
             persisted value is left untouched; Omni 1080p/720p lives in the Vids section. */}
         {!external && <VideoModelSelect value={draft.video_model_key} ingredients={phased} persisted={plan ? plan.video_model_key ?? null : undefined} disabled={busy || readOnly} onChange={value => update('video_model_key', value)} hint={draft.video_model_key === 'macaron_cookie_r2v_10s' ? '10 giây/clip · 720p dọc · một ảnh đã chọn tại Tab 2, đóng băng khi Tiếp tục tạo clip. Cần chọn hướng dọc và Flow target.' : undefined} />}</div>

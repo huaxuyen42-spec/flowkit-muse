@@ -24,9 +24,9 @@ export function pageModeOf(batch: Pick<ProductionInputBatch, 'review_mode' | 'vi
   return batch.review_mode === 'PHASED' ? 'PHASED' : 'AUTO'
 }
 export function newBatchDraft(mode: BatchPageMode): AutoBatchDraft {
-  if (mode === 'PHASED') return { ...emptyDraft, review_mode: 'PHASED' }
+  if (mode === 'PHASED') return { ...emptyDraft, review_mode: 'PHASED', image_model: 'NANO_BANANA_3', image_thinking: 'MEDIUM', image_resolution: '1K' }
   // Flow x Muse: a HYBRID batch on the MUSE engine; portrait by default (Muse 9:16).
-  if (mode === 'MUSE') return { ...emptyDraft, orientation: 'VERTICAL', review_mode: 'HYBRID', video_engine: 'MUSE', muse_duration_sec: 8 }
+  if (mode === 'MUSE') return { ...emptyDraft, orientation: 'VERTICAL', review_mode: 'HYBRID', video_engine: 'MUSE', image_engine: 'FLOW', image_model: 'NANO_BANANA_3', image_thinking: 'MEDIUM', image_resolution: '1K', muse_duration_sec: 8 }
   if (mode === 'HYBRID') return { ...emptyDraft, review_mode: 'HYBRID', video_engine: 'GOOGLE_VIDS', vids_profile_id: null, vids_model: 'OMNI_1080P', vids_aspect_ratio: '9:16', vids_duration_sec: 8 }
   return { ...emptyDraft }
 }

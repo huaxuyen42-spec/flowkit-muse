@@ -52,12 +52,14 @@ export interface ProductionPresetAsset {
 export interface ProductionPreset {
   id: string; name: string; description: string | null
   orientation: string; material: string; image_prompt: string; clip_prompts: string[]
+  image_model?: FlowImageModel | null; image_thinking?: FlowImageThinking | null; image_resolution?: FlowImageResolution | null
   video_model_key?: string | null; vids_model?: VidsModel | null; vids_aspect_ratio?: VidsAspectRatio | null; vids_duration_sec?: VidsDuration | null
   kol_enabled: boolean; kol_asset: ProductionPresetAsset | null; archived_at: string | null; created_at: string; updated_at: string
 }
 export interface ProductionPresetDraft {
   name: string; description: string; orientation: string; material: string
   image_prompt: string; clip_prompts: string[]; kol_enabled: boolean
+  image_model?: FlowImageModel | null; image_thinking?: FlowImageThinking | null; image_resolution?: FlowImageResolution | null
   video_model_key?: string | null; vids_model?: VidsModel | null; vids_aspect_ratio?: VidsAspectRatio | null; vids_duration_sec?: VidsDuration | null
 }
 export interface CustomDefaults {
@@ -80,6 +82,9 @@ export interface AppliedPresetSnapshot {
 }
 export interface AutoBatchDraft {
   image_engine?: 'FLOW' | 'MUSE'
+  image_model?: FlowImageModel | null
+  image_thinking?: FlowImageThinking | null
+  image_resolution?: FlowImageResolution | null
   video_prompt_mode?: 'COMMON' | 'JSON'
   flow_target?: FlowTarget | null
   name: string; flowkit_project_id: string; orientation: string; material: string; image_prompt: string
@@ -99,6 +104,9 @@ export interface AutoBatchDraft {
   muse_duration_sec?: MuseDuration
 }
 export type MuseDuration = 5 | 6 | 8 | 10
+export type FlowImageModel = 'NANO_BANANA_3' | 'NANO_BANANA_2_1' | 'NANO_BANANA_2_LITE' | 'NANO_BANANA_PRO'
+export type FlowImageThinking = 'LOW' | 'MEDIUM' | 'HIGH'
+export type FlowImageResolution = '1K' | '2K'
 export type VidsModel = 'OMNI_1080P' | 'OMNI_720P'
 export type VidsAspectRatio = '9:16' | '16:9'
 export type VidsDuration = 8 | 10
@@ -314,13 +322,15 @@ export interface DeliveryBulkReport { created: Delivery[]; existing: Delivery[];
 export type PhasedPhase = 'SETUP' | 'IMAGE_GENERATION' | 'IMAGE_REVIEW' | 'IMAGES_READY' | 'CLIP_GENERATION' | 'CLIPS_READY'
 export type PhasedImageState = 'NOT_STARTED' | 'GENERATING' | 'REGENERATING' | 'WAITING' | 'READY' | 'FAILED' | 'UNKNOWN'
 export interface PhasedImageVersion {
-  image_engine?: 'FLOW' | 'MUSE' | 'MANUAL'; aspect_warning?: boolean; history_only?: boolean
+  image_engine?: 'FLOW' | 'MUSE' | 'MANUAL'; aspect_warning?: boolean; config_warning?: string | null; history_only?: boolean
+  image_model?: FlowImageModel | null; image_thinking?: FlowImageThinking | null; image_resolution?: FlowImageResolution | null
   asset_id: string; version: number; status: 'READY' | 'GENERATING' | 'FAILED' | 'UNKNOWN'
   decision: 'PENDING' | 'APPROVED' | 'REJECTED'; prompt: string | null; preview_url: string | null; error: string | null; created_at: string
 }
 export interface PhasedReviewItem {
   can_upload_manual?: boolean; manual_upload_block_reason?: string | null
   ai_export_stale?: boolean
+  image_model?: FlowImageModel | null; image_thinking?: FlowImageThinking | null; image_resolution?: FlowImageResolution | null
   item_id: string; position: number; original_filename: string; ref_asset_url: string | null
   job_id: string; name: string; job_status: ProductionStatus; error: string | null; image_prompt: string
   image_state: PhasedImageState; selected_asset_id: string | null; selection: 'AUTO' | 'MANUAL' | null
@@ -343,7 +353,7 @@ export interface PhasedPauseState {
 }
 export interface PhasedReview {
   batch_id: string; review_mode: ReviewMode; phase: PhasedPhase; total: number
-  video_prompt_mode?: 'COMMON' | 'JSON'
+  video_engine?: VideoEngine; video_prompt_mode?: 'COMMON' | 'JSON'
   counts: Record<PhasedImageState, number>; items: PhasedReviewItem[]
   can_continue: boolean; continue_block_reason: string | null
   eligible_count: number; transitioned_job_ids?: string[]; skipped_job_ids?: string[]

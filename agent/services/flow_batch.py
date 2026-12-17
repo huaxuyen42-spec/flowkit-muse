@@ -67,20 +67,45 @@ CAPTCHA_VIDEO = "VIDEO_GENERATION"
 #: happen in the page, moments before the request leaves.
 CAPTCHA_SLOT = "__CAPTCHA__"
 
-#: Wire names this path accepts. Everything else is rejected outright by Flow.
-#: ``GEM_PIX_2`` is Nano Banana Pro, ``NARWHAL`` is Banana 2. Flow Kit uses Pro
-#: by default (see agent/models.json), which is also what the new path defaults
-#: to; a caller that wants Banana 2 has to name it.
-IMAGE_MODELS = {"GEM_PIX_2", "NARWHAL", "BELUGA", "BELUGA_THINKING_MED", "HARBOR_SEAL"}
+#: Wire names this path accepts (verified via live capture on flow.google.com).
+#: Unknown models are rejected rather than silently falling back to another model.
+IMAGE_MODELS = {
+    "GEM_PIX_2", "NARWHAL", "HARBOR_SEAL",
+    "BELUGA", "BELUGA_THINKING_LOW", "BELUGA_THINKING_MED", "BELUGA_THINKING_HIGH",
+}
 IMAGE_MODEL = "GEM_PIX_2"
 
 #: The nicknames models.json speaks, resolved to wire names.
+#: NARWHAL was retired by Google ([5] NOT_FOUND); NANO_BANANA_2 aliases to BELUGA.
 IMAGE_MODEL_BY_NICKNAME = {
     "NANO_BANANA_PRO": "GEM_PIX_2",
-    "NANO_BANANA_2": "NARWHAL",
+    "NANO_BANANA_2": "BELUGA",
     "NANO_BANANA_2_1": "BELUGA",
     "NANO_BANANA_3": "BELUGA_THINKING_MED",
     "NANO_BANANA_2_LITE": "HARBOR_SEAL",
+    "NANO_BANANA_LITE": "HARBOR_SEAL",
+}
+IMAGE_NICKNAME_BY_WIRE = {
+    "BELUGA_THINKING_MED": "NANO_BANANA_3",
+    "BELUGA": "NANO_BANANA_2_1",
+    "HARBOR_SEAL": "NANO_BANANA_2_LITE",
+    "GEM_PIX_2": "NANO_BANANA_PRO",
+}
+FLOW_IMAGE_MODEL_KEYS = ("NANO_BANANA_3", "NANO_BANANA_2_1", "NANO_BANANA_2_LITE", "NANO_BANANA_PRO")
+DEFAULT_FLOW_IMAGE_MODEL = "NANO_BANANA_3"
+DEFAULT_FLOW_IMAGE_THINKING = "MEDIUM"
+DEFAULT_FLOW_IMAGE_RESOLUTION = "1K"
+
+#: Thinking levels (`Z9cAtf` item[14]) verified across live captures.
+IMAGE_THINKING_CODES = {"LOW": 2, "MEDIUM": 3, "HIGH": 4}
+#: Direct generation resolution (`Z9cAtf` item[17]) verified across live captures.
+IMAGE_RESOLUTION_CODES = {"1K": 1, "2K": 2}
+#: Per-wire-model capabilities verified across 9 live captures.
+IMAGE_MODEL_CAPABILITIES = {
+    "BELUGA_THINKING_MED": {"thinking": True, "resolution_2k": True},
+    "BELUGA":              {"thinking": True, "resolution_2k": False},
+    "HARBOR_SEAL":         {"thinking": False, "resolution_2k": False},
+    "GEM_PIX_2":           {"thinking": False, "resolution_2k": False},
 }
 
 #: Image aspect ratios, measured by generating one of each and reading the
@@ -178,6 +203,8 @@ class RpcResult:
 class GeneratedImage:
     media_id: str
     url: str
+    actual: Optional[dict[str, Any]] = None
+    config_warning: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -202,18 +229,91 @@ class MediaUrls:
     media_id: str
     video: Optional[str] = None
     image: Optional[str] = None
+    actual: Optional[dict[str, Any]] = None
 
 
 # ── model / aspect resolvers ─────────────────────────────────────────────────
 
 def resolve_image_model(key: Optional[str]) -> str:
-    """Nickname or wire name in, wire name out; anything unknown coerces."""
+    """Nickname or wire name in, wire name out; never silently falls back on unknown models."""
+    if key is None or (isinstance(key, str) and not key.strip()):
+        return IMAGE_MODEL
     if isinstance(key, str):
-        if key in IMAGE_MODEL_BY_NICKNAME:
-            return IMAGE_MODEL_BY_NICKNAME[key]
-        if key in IMAGE_MODELS:
-            return key
-    return IMAGE_MODEL
+        cleaned = key.strip()
+        if cleaned in IMAGE_MODEL_BY_NICKNAME:
+            return IMAGE_MODEL_BY_NICKNAME[cleaned]
+        if cleaned in IMAGE_MODELS:
+            return cleaned
+    raise ValueError(f"Unsupported Flow image model: {key!r}")
+
+
+def resolve_image_thinking(level: Optional[str | int]) -> int:
+    if level is None or (isinstance(level, str) and not level.strip()):
+        return IMAGE_THINKING_CODES[DEFAULT_FLOW_IMAGE_THINKING]
+    if isinstance(level, int) and not isinstance(level, bool) and level in IMAGE_THINKING_CODES.values():
+        return level
+    key = str(level).strip().upper()
+    if key in IMAGE_THINKING_CODES:
+        return IMAGE_THINKING_CODES[key]
+    raise ValueError(f"Unsupported Flow image thinking level: {level!r}")
+
+
+def resolve_image_resolution(resolution: Optional[str | int]) -> int:
+    if resolution is None or (isinstance(resolution, str) and not resolution.strip()):
+        return IMAGE_RESOLUTION_CODES[DEFAULT_FLOW_IMAGE_RESOLUTION]
+    if isinstance(resolution, int) and not isinstance(resolution, bool) and resolution in IMAGE_RESOLUTION_CODES.values():
+        return resolution
+    key = str(resolution).strip().upper()
+    if key in IMAGE_RESOLUTION_CODES:
+        return IMAGE_RESOLUTION_CODES[key]
+    raise ValueError(f"Unsupported Flow image resolution: {resolution!r}")
+
+
+def normalize_flow_image_config(model: Optional[str], thinking: Optional[str] = None,
+                                resolution: Optional[str] = None) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Validate and canonicalize (image_model, image_thinking, image_resolution) for storage.
+
+    When `model` is None (legacy/omitted), rejects stray thinking/resolution overrides
+    and returns (None, None, None) so existing batches keep their historical behavior.
+    """
+    if model is None or (isinstance(model, str) and not model.strip()):
+        if thinking is not None or resolution is not None:
+            raise ValueError("image_model is required when specifying image_thinking or image_resolution.")
+        return None, None, None
+    wire = resolve_image_model(model)
+    canonical = IMAGE_NICKNAME_BY_WIRE.get(wire)
+    if not canonical or wire not in IMAGE_MODEL_CAPABILITIES:
+        raise ValueError(f"Unsupported Flow image model: {model!r}")
+    caps = IMAGE_MODEL_CAPABILITIES[wire]
+
+    norm_thinking: Optional[str] = None
+    if caps["thinking"]:
+        if thinking is None or (isinstance(thinking, str) and not thinking.strip()):
+            norm_thinking = DEFAULT_FLOW_IMAGE_THINKING
+        else:
+            key = str(thinking).strip().upper()
+            if key not in IMAGE_THINKING_CODES:
+                raise ValueError(f"Unsupported Flow image thinking level: {thinking!r}")
+            norm_thinking = key
+    elif thinking is not None and str(thinking).strip():
+        raise ValueError(f"Model {canonical} does not support thinking level.")
+
+    norm_resolution: Optional[str] = None
+    if caps["resolution_2k"]:
+        if resolution is None or (isinstance(resolution, str) and not resolution.strip()):
+            norm_resolution = DEFAULT_FLOW_IMAGE_RESOLUTION
+        else:
+            key = str(resolution).strip().upper()
+            if key not in IMAGE_RESOLUTION_CODES:
+                raise ValueError(f"Unsupported Flow image resolution: {resolution!r}")
+            norm_resolution = key
+    elif resolution is not None and str(resolution).strip():
+        key = str(resolution).strip().upper()
+        if key != "1K":
+            raise ValueError(f"Model {canonical} does not support {key} direct image resolution.")
+        norm_resolution = None
+
+    return canonical, norm_thinking, norm_resolution
 
 
 def resolve_video_model(key: Optional[str]) -> str:
@@ -379,17 +479,38 @@ def image_async_request(prompt: str, project_id: str, count: int = 1,
                         aspect: Any = ASPECT_SQUARE, seed: Optional[int] = None,
                         prompts: Optional[list[str]] = None,
                         model: str = IMAGE_MODEL,
-                        ref_media_ids: Optional[list[str]] = None) -> str:
-    """Async image generation submit (`Z9cAtf`), polled with `iFxMud`."""
+                        ref_media_ids: Optional[list[str]] = None,
+                        thinking_level: Optional[str | int] = None,
+                        resolution: Optional[str | int] = None) -> str:
+    """Async image generation submit (`Z9cAtf`), polled with `iFxMud`.
+
+    Exact array length & slots match the 9 live Flow captures:
+    - BELUGA_THINKING_MED (Banana 3): len 18 — item[14]=thinking(2|3|4), item[17]=res(1|2).
+    - BELUGA (Banana 2.1):            len 15 — item[14]=thinking(2|3|4), no item[17].
+    - HARBOR_SEAL / GEM_PIX_2:        len 14 — no item[14..17].
+    """
+    wire_model = resolve_image_model(model)
+    caps = IMAGE_MODEL_CAPABILITIES.get(wire_model, {"thinking": False, "resolution_2k": False})
+    think_code = resolve_image_thinking(thinking_level) if caps["thinking"] else None
+    res_code = resolve_image_resolution(resolution) if caps["resolution_2k"] else None
+    if not caps["thinking"] and thinking_level is not None and str(thinking_level).strip():
+        raise ValueError(f"Model {wire_model} does not support thinking_level")
+    if not caps["resolution_2k"] and resolution is not None and str(resolution).strip() and str(resolution).strip().upper() != "1K":
+        raise ValueError(f"Model {wire_model} does not support direct resolution {resolution!r}")
     ratio = resolve_aspect(aspect)
     base = seed if seed is not None else random.randint(1, 10**9)
     items = []
     for index in range(max(1, count)):
         text = prompts[index] if prompts and index < len(prompts) else prompt
         refs = [_reference(mid) for mid in (ref_media_ids or [])] or None
-        items.append([None, None, refs, base + index * 9973, ratio, model, None,
-                      _context(project_id), [[[text]]], None, None, None,
-                      _client_uuid(), _client_uuid(), 3, None, None, 1])
+        item: list[Any] = [None, None, refs, base + index * 9973, ratio, wire_model, None,
+                           _context(project_id), [[[text]]], None, None, None,
+                           _client_uuid(), _client_uuid()]
+        if caps["resolution_2k"]:
+            item.extend([think_code, None, None, res_code])
+        elif caps["thinking"]:
+            item.append(think_code)
+        items.append(item)
     return build_envelope(RPC_GEN_IMAGE_ASYNC,
                           [items, None, _context(project_id), [_client_uuid()]])
 
@@ -414,6 +535,63 @@ def read_image_async_submit(payload: Any) -> list[str]:
     return media_ids
 
 
+_THINKING_BY_CODE = {code: name for name, code in IMAGE_THINKING_CODES.items()}
+_RESOLUTION_BY_CODE = {code: name for name, code in IMAGE_RESOLUTION_CODES.items()}
+_THINKING_LABELS_VI = {"LOW": "Thấp", "MEDIUM": "Trung bình", "HIGH": "Cao"}
+
+
+def read_image_actual_config(record: Any) -> dict[str, Any]:
+    """Read server-recorded (image_thinking, image_resolution, width, height) from iFxMud/as29s."""
+    out: dict[str, Any] = {}
+    if not isinstance(record, list):
+        return out
+    detail = record[5] if len(record) > 5 and isinstance(record[5], list) else None
+    gen = detail[6] if detail and len(detail) > 6 and isinstance(detail[6], list) else None
+    params = gen[3] if gen and len(gen) > 3 and isinstance(gen[3], list) else None
+    if params:
+        if len(params) > 3 and isinstance(params[3], int) and params[3] in _THINKING_BY_CODE:
+            out["image_thinking"] = _THINKING_BY_CODE[params[3]]
+        if len(params) > 6 and isinstance(params[6], int) and params[6] in _RESOLUTION_BY_CODE:
+            out["image_resolution"] = _RESOLUTION_BY_CODE[params[6]]
+    info = record[6] if len(record) > 6 and isinstance(record[6], list) else None
+    dims = info[2] if info and len(info) > 2 and isinstance(info[2], list) and len(info[2]) >= 2 else None
+    if dims and isinstance(dims[0], int) and isinstance(dims[1], int):
+        out["width"], out["height"] = dims[0], dims[1]
+    return out
+
+
+def detect_image_downgrade(
+    requested_model: Optional[str],
+    requested_thinking: Optional[str],
+    requested_resolution: Optional[str],
+    actual: Optional[dict[str, Any]],
+) -> Optional[str]:
+    """Return a non-blocking warning when Flow downgraded thinking or resolution below requested."""
+    if not actual or not isinstance(actual, dict):
+        return None
+    diffs: list[str] = []
+    req_th = str(requested_thinking).strip().upper() if requested_thinking else None
+    act_th = actual.get("image_thinking")
+    if req_th in IMAGE_THINKING_CODES and act_th in IMAGE_THINKING_CODES:
+        if IMAGE_THINKING_CODES[act_th] < IMAGE_THINKING_CODES[req_th]:
+            diffs.append(f"tư duy {_THINKING_LABELS_VI[req_th]} → {_THINKING_LABELS_VI[act_th]}")
+    req_res = str(requested_resolution).strip().upper() if requested_resolution else None
+    act_res = actual.get("image_resolution")
+    if req_res in IMAGE_RESOLUTION_CODES:
+        res_downgraded = (
+            act_res in IMAGE_RESOLUTION_CODES
+            and IMAGE_RESOLUTION_CODES[act_res] < IMAGE_RESOLUTION_CODES[req_res]
+        )
+        w, h = actual.get("width"), actual.get("height")
+        if res_downgraded:
+            diffs.append(f"độ phân giải {req_res} → {act_res}")
+        elif req_res == "2K" and isinstance(w, int) and isinstance(h, int) and max(w, h) < 2000:
+            diffs.append(f"độ phân giải 2K → {w}×{h}")
+    if not diffs:
+        return None
+    return f"Google Flow đã hạ cấu hình so với yêu cầu ({', '.join(diffs)}) — giữ nguyên ảnh."
+
+
 def read_image_poll(payload: Any) -> list[dict]:
     """Read per-media status from an `iFxMud` poll response."""
     records = payload[0] if isinstance(payload, list) and payload else None
@@ -429,14 +607,18 @@ def read_image_poll(payload: Any) -> list[dict]:
         imgs = read_images([record])
         url = imgs[0].url if imgs else None
         error = read_operation_error(record) if code == IMAGE_POLL_FAILED else None
-        out.append({
+        entry = {
             "media_id": record[0],
             "status_code": code,
             "done": code == IMAGE_POLL_DONE or bool(url),
             "failed": code == IMAGE_POLL_FAILED,
             "error": error,
             "url": url,
-        })
+        }
+        actual = read_image_actual_config(record)
+        if actual:
+            entry["actual"] = actual
+        out.append(entry)
     return out
 
 
@@ -737,4 +919,7 @@ def read_media_urls(payload: Any, media_id: str) -> MediaUrls:
             video = text
         elif MEDIA_HOST + "/image/" in text and image is None:
             image = text
-    return MediaUrls(media_id=media_id, video=video, image=image)
+    return MediaUrls(
+        media_id=media_id, video=video, image=image,
+        actual=read_image_actual_config(payload) or None,
+    )

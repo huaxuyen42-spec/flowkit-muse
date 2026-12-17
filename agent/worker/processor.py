@@ -452,8 +452,18 @@ async def _process_one_live(req, deferred=None, retry_after=None):
             if not historical:
                 await crud.update_request(rid, status="COMPLETED", media_id=gen_result.media_id, output_url=gen_result.url)
             if owned:
+                meta_patch = {}
+                media_list = (result.get("data") or {}).get("media") if isinstance(result.get("data"), dict) else None
+                if isinstance(media_list, list) and media_list:
+                    gi = (media_list[0].get("image") or {}).get("generatedImage") or {}
+                    if gi.get("configWarning"):
+                        meta_patch["config_warning"] = gi["configWarning"]
+                    if gi.get("actualConfig"):
+                        meta_patch["actual_image_config"] = gi["actualConfig"]
                 canonical = await production_workflow.generation_success(
-                    rid, gen_result.media_id, gen_result.url, **({'historical': True} if historical else {}))
+                    rid, gen_result.media_id, gen_result.url,
+                    **({'historical': True} if historical else {}),
+                    **({'metadata_patch': meta_patch} if meta_patch else {}))
             else:
                 canonical = True
             if req_type in ("GENERATE_CHARACTER_IMAGE", "REGENERATE_CHARACTER_IMAGE", "EDIT_CHARACTER_IMAGE"):
@@ -495,7 +505,12 @@ async def _dispatch(req: dict, orientation: str, video_model_key: str | None = N
         scene["_project_id"] = pid
 
         if req_type in ("GENERATE_IMAGE", "REGENERATE_IMAGE"):
-            return await ops.generate_scene_image(scene, orientation)
+            from agent.db.production_workflow import image_config_for_request
+            img_model, img_thinking, img_res = await image_config_for_request(rid)
+            return await ops.generate_scene_image(
+                scene, orientation,
+                image_model=img_model, image_thinking=img_thinking, image_resolution=img_res,
+            )
         if req_type == "EDIT_IMAGE":
             return await ops.edit_scene_image(scene, orientation, source_media_id=req.get("source_media_id"))
         if req_type in ("GENERATE_VIDEO", "REGENERATE_VIDEO"):

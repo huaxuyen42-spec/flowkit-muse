@@ -17,10 +17,11 @@ export function AutoBatchSummary({ draft, plan, projects, pendingCount, pendingK
   const preset = draft.applied_preset?.preset_name_at_creation || savedPreset
   const kolReady = !!(pendingKol || plan?.kol_asset || draft.applied_preset?.kol_asset)
   const hybrid = mode === 'HYBRID', muse = mode === 'MUSE', external = hybrid || muse
+  const museImage = muse && draft.image_engine === 'MUSE'
   const ratio = vidsAspectRatio(draft.orientation)
   const missing = [
     !draft.name.trim() && 'Tên lô',
-    !draft.flowkit_project_id && 'Google Flow project',
+    !museImage && !draft.flowkit_project_id && 'Google Flow project',
     !draft.material && 'Phong cách',
     !products && 'Ảnh sản phẩm',
     !draft.image_prompt.trim() && 'Prompt tạo ảnh',
@@ -39,13 +40,13 @@ export function AutoBatchSummary({ draft, plan, projects, pendingCount, pendingK
       <div className="auto-batch-total"><span>Tổng clip dự kiến</span><strong>{products * clips}</strong></div>
     </div>
     <dl className="auto-batch-facts">
-      <div><dt>Google Flow project</dt><dd>{project?.name || (draft.flowkit_project_id ? 'Dự án chưa có trong danh sách hoạt động' : 'Chưa chọn')}</dd></div>
-      <div><dt>Tab/account</dt><dd>{targetLabel(draft.flow_target)}</dd></div>
+      {!museImage && <div><dt>Google Flow project</dt><dd>{project?.name || (draft.flowkit_project_id ? 'Dự án chưa có trong danh sách hoạt động' : 'Chưa chọn')}</dd></div>}
+      {!museImage && <div><dt>Tab/account</dt><dd>{targetLabel(draft.flow_target)}</dd></div>}
       {hybrid && <div><dt>Engine ảnh</dt><dd>Google Flow</dd></div>}
       {hybrid && <div><dt>Engine video</dt><dd>Google Vids</dd></div>}
       {hybrid && <div><dt>Tài khoản Vids</dt><dd>{draft.vids_profile_id || 'Chưa chọn'}</dd></div>}
       {hybrid && <div><dt>Model clip</dt><dd>{(draft.vids_model ?? 'OMNI_1080P') === 'OMNI_720P' ? 'Omni 720p' : 'Omni 1080p'}</dd></div>}
-      {muse && <div><dt>Engine ảnh</dt><dd>Google Flow</dd></div>}
+      {muse && <div><dt>Engine ảnh</dt><dd>{museImage ? 'Muse' : 'Google Flow'}</dd></div>}
       {muse && <div><dt>Engine video</dt><dd>Muse (nhiều tài khoản)</dd></div>}
       {!external && <div><dt>Video model</dt><dd>{draft.video_model_key ? videoModelName(draft.video_model_key) : UNRECORDED_MODEL_LABEL}</dd></div>}
       <div><dt>Khung hình</dt><dd>{external ? (ratio === '9:16' ? 'Dọc · 9:16' : 'Ngang · 16:9') : draft.orientation === 'VERTICAL' ? 'Dọc · 9:16' : draft.orientation === 'HORIZONTAL' ? 'Ngang · 16:9' : 'Chưa xác định'}</dd></div>

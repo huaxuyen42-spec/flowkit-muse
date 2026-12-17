@@ -64,8 +64,10 @@ export function AutoBatchPreRun({ plan, projects, target, runAll }: {
   return <>
     <dl className="auto-batch-review-facts">
       <div><dt>Tên lô</dt><dd>{plan.name}</dd></div>
-      <div><dt>Google Flow project</dt><dd>{projectName(plan.flowkit_project_id, projects)}</dd></div>
-      <div><dt>Tab/account</dt><dd>{targetLabel(plan.flow_target)}</dd></div>
+      {plan.image_engine === 'MUSE'
+        ? <div><dt>Engine ảnh</dt><dd>Muse</dd></div>
+        : <><div><dt>Google Flow project</dt><dd>{projectName(plan.flowkit_project_id, projects)}</dd></div>
+          <div><dt>Tab/account</dt><dd>{targetLabel(plan.flow_target)}</dd></div></>}
       <div><dt>Video model đã lưu</dt><dd>{model(plan.video_model_key)}</dd></div>
       <div><dt>Khung hình / phong cách</dt><dd>{aspect(plan.orientation)} · {plan.material}</dd></div>
       <div><dt>Ảnh sản phẩm / job dự kiến</dt><dd>{plan.items.length} / {plan.summary.production_jobs_expected}</dd></div>

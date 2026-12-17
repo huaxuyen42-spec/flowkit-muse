@@ -1,6 +1,7 @@
 """Transactional production state transitions; generation stays in FlowKit's queue."""
 import json
 import logging
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4, uuid5
@@ -116,9 +117,41 @@ async def video_model_for_request(rid):
     return row['video_model_key'] if row else None
 
 
+async def image_config_for_request(rid):
+    """Per-attempt Flow image config (model, thinking, resolution) for request `rid`.
+
+    Reads all three fields from the most specific layer that sets `image_model`
+    (request -> attempt -> job) so a per-image regenerate override to a model
+    without thinking/2K never inherits stale thinking/2K from the job."""
+    async with schema._db_lock:
+        row = await _one(
+            await schema.get_db(),
+            '''SELECT r.image_model AS r_m, r.image_thinking AS r_t, r.image_resolution AS r_r,
+                      a.image_model AS a_m, a.image_thinking AS a_t, a.image_resolution AS a_r,
+                      j.image_model AS j_m, j.image_thinking AS j_t, j.image_resolution AS j_r
+               FROM request r
+               LEFT JOIN production_attempt a ON a.request_id=r.id
+               LEFT JOIN production_job j ON j.id=a.job_id
+               WHERE r.id=?''',
+            (rid,),
+        )
+    if not row:
+        return None, None, None
+    for prefix in ('r', 'a', 'j'):
+        if row.get(f'{prefix}_m'):
+            return row[f'{prefix}_m'], row[f'{prefix}_t'], row[f'{prefix}_r']
+    return None, None, None
+
+
 async def migrate(db):
     """Add dispatch evidence and active-attempt constraints without replacing tables."""
-    for table, column in (('production_job', 'ingredient_media_id'), ('request', 'video_model_key')):
+    for table, column in (
+        ('production_job', 'ingredient_media_id'),
+        ('request', 'video_model_key'),
+        ('request', 'image_model'),
+        ('request', 'image_thinking'),
+        ('request', 'image_resolution'),
+    ):
         existing = {r[1] for r in await (await db.execute(f'PRAGMA table_info({table})')).fetchall()}
         if column not in existing:
             await db.execute(f'ALTER TABLE {table} ADD COLUMN {column} TEXT')
@@ -130,7 +163,7 @@ async def migrate(db):
     if 'auto_retry' not in columns:
         await db.execute('ALTER TABLE production_attempt ADD COLUMN auto_retry INTEGER NOT NULL DEFAULT 0')
     for name in ('unknown_since', 'retry_of_attempt_id', 'submitted_at', 'retry_sent_at', 'abandoned_at', 'abandon_reason',
-                 'video_media_seen_id'):
+                 'video_media_seen_id', 'image_model', 'image_thinking', 'image_resolution'):
         if name not in columns:
             await db.execute(f'ALTER TABLE production_attempt ADD COLUMN {name} TEXT')
     for name, definition in (('abandon_after_seconds', 'INTEGER'),
@@ -340,12 +373,22 @@ async def _queue(db, job, clip, stage, *, independent=False, edit_prompt=None, a
         source_ref_media_id=source_ref_media_id)
     if source_media_id is not None:
         await db.execute('UPDATE request SET video_model_key=? WHERE id=?', (job.get('video_model_key'), rid))
+    if image and job.get('image_model'):
+        await db.execute(
+            'UPDATE request SET image_model=?,image_thinking=?,image_resolution=? WHERE id=?',
+            (job.get('image_model'), job.get('image_thinking'), job.get('image_resolution'), rid),
+        )
     asset_id = await _insert_asset(db, job['id'], ProductionAssetCreate(
         kind='GENERATED_IMAGE' if image else 'CLIP', clip_id=None if image else clip['id']))
     target = job.get('flow_target') if target is _UNSET else target
-    await _new_attempt(db, job['id'], stage, clip_id=None if image else clip['id'], request_id=rid,
-                       output_asset_id=asset_id, independent=independent, auto=auto,
-                       flow_target=target)
+    aid = await _new_attempt(db, job['id'], stage, clip_id=None if image else clip['id'], request_id=rid,
+                             output_asset_id=asset_id, independent=independent, auto=auto,
+                             flow_target=target)
+    if image and job.get('image_model'):
+        await db.execute(
+            'UPDATE production_attempt SET image_model=?,image_thinking=?,image_resolution=? WHERE id=?',
+            (job.get('image_model'), job.get('image_thinking'), job.get('image_resolution'), aid),
+        )
     if image:
         await _update(db, 'production_job', job['id'], generated_image_asset_id=asset_id)
     else:
@@ -1032,7 +1075,7 @@ async def recover_generation(req):
         return True
 
 
-async def generation_success(rid, media_id, output_url, *, historical=False):
+async def generation_success(rid, media_id, output_url, *, historical=False, metadata_patch=None):
     """Persist a production result and atomically claim its slot if still empty."""
     async with transaction() as db:
         from agent.services.production_lifecycle import fenced
@@ -1045,11 +1088,15 @@ async def generation_success(rid, media_id, output_url, *, historical=False):
         asset_id = attempt.get('output_asset_id')
         if not asset_id:
             return False
-        asset = await _one(db, 'SELECT status,flow_media_id FROM production_asset WHERE id=?', (asset_id,))
+        asset = await _one(db, 'SELECT status,flow_media_id,metadata FROM production_asset WHERE id=?', (asset_id,))
         if asset and asset['status'] == 'COMPLETED' and asset.get('flow_media_id'):
             return False
-        await _update(db, 'production_asset', asset_id, status='COMPLETED',
-                      flow_media_id=media_id, remote_url=output_url)
+        asset_updates = dict(status='COMPLETED', flow_media_id=media_id, remote_url=output_url)
+        if metadata_patch:
+            merged_meta = json.loads(asset['metadata'] or '{}') if asset else {}
+            merged_meta.update(metadata_patch)
+            asset_updates['metadata'] = json.dumps(merged_meta)
+        await _update(db, 'production_asset', asset_id, **asset_updates)
         # Terminal success ends the verification campaign and settles the request
         # row itself: a late callback for a held/failed request must read as a
         # finished version, never as an unresolved send.
@@ -1153,7 +1200,9 @@ async def generation_failure(rid, result):
         elif definitive:
             # Durable named-rejection marker: eligibility can prove this submit
             # never produced a render, so a target switch may safely re-send it.
-            # Never persist the raw submit text; the category stays in logs/evidence.
+            # Never persist the raw submit text; keep the safe rejection code/reason in logs.
+            safe_reason = re.sub(r'https?://\S+', '<url>', message)[:200]
+            logger.warning("Request %s rejected definitively by Flow (type=%s): %s", rid[:8], req['type'], safe_reason)
             await _update(db, 'request', rid, status='FAILED',
                           error_message='PRODUCTION_REJECTED: Flow rejected or failed the production generation.')
         elif req['request_id'] and req['type']=='GENERATE_VIDEO':

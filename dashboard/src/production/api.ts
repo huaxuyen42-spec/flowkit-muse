@@ -112,9 +112,19 @@ export const vidsBody = (draft: AutoBatchDraft) => (
     vids_aspect_ratio: vidsAspectRatio(draft.orientation),
     vids_duration_sec: draft.vids_duration_sec ?? 8,
   } : {})
+export const flowImageBody = (draft: Pick<AutoBatchDraft, 'image_engine' | 'image_model' | 'image_thinking' | 'image_resolution'>) => {
+  if (draft.image_engine === 'MUSE') return {}
+  if (!draft.image_model) return {}
+  return {
+    image_model: draft.image_model,
+    ...(draft.image_thinking ? { image_thinking: draft.image_thinking } : {}),
+    ...(draft.image_resolution ? { image_resolution: draft.image_resolution } : {}),
+  }
+}
 export const inputBatchBody = (draft: AutoBatchDraft) => ({
   name: draft.name.trim(), flowkit_project_id: draft.flowkit_project_id, flow_target: draft.flow_target, orientation: draft.orientation,
-  material: draft.material, image_prompt: draft.image_prompt, ...videoPromptBody(draft), kol_enabled: draft.kol_enabled,
+  material: draft.material || 'realistic', image_prompt: draft.image_prompt, ...videoPromptBody(draft), kol_enabled: draft.kol_enabled,
+  ...flowImageBody(draft),
   ...(draft.video_engine === 'MUSE' ? { material: 'realistic', image_engine: draft.image_engine ?? 'FLOW',
     ...(draft.image_engine === 'MUSE' ? { flowkit_project_id: null, flow_target: null } : {}) } : {}),
   video_model_key: draft.video_model_key ?? null,
@@ -133,7 +143,7 @@ const uploadBody = (files: File[]) => { const body = new FormData(); files.forEa
 export const inputBatchAPI = {
   get: (id: string) => fetchAPI<ProductionInputBatch>(`/api/production/input-batches/${id}`),
   create: (draft: AutoBatchDraft, key: string) => fetchAPI<ProductionInputBatch>('/api/production/input-batches', { method: 'POST', headers: { 'Idempotency-Key': key }, body: JSON.stringify(inputBatchBody(draft)) }),
-  update: (id: string, draft: AutoBatchDraft, updatedAt: string, persistedModel?: string | null) => fetchAPI<ProductionInputBatch>(`/api/production/input-batches/${id}`, { method: 'PATCH', body: JSON.stringify({ name: draft.name.trim(), flowkit_project_id: draft.image_engine === 'MUSE' ? null : draft.flowkit_project_id, flow_target: draft.image_engine === 'MUSE' ? null : draft.flow_target, orientation: draft.orientation, material: draft.material, image_prompt: draft.image_prompt, ...videoPromptBody(draft), kol_enabled: draft.kol_enabled, ...modelChange(persistedModel, draft.video_model_key), ...vidsBody(draft), ...(draft.video_engine === 'MUSE' ? { material: 'realistic', image_engine: draft.image_engine ?? 'FLOW' } : {}), expected_updated_at: updatedAt }) }),
+  update: (id: string, draft: AutoBatchDraft, updatedAt: string, persistedModel?: string | null) => fetchAPI<ProductionInputBatch>(`/api/production/input-batches/${id}`, { method: 'PATCH', body: JSON.stringify({ name: draft.name.trim(), flowkit_project_id: draft.image_engine === 'MUSE' ? null : draft.flowkit_project_id, flow_target: draft.image_engine === 'MUSE' ? null : draft.flow_target, orientation: draft.orientation, material: draft.material || 'realistic', image_prompt: draft.image_prompt, ...videoPromptBody(draft), kol_enabled: draft.kol_enabled, ...modelChange(persistedModel, draft.video_model_key), ...vidsBody(draft), ...(draft.image_engine === 'MUSE' ? { image_model: null, image_thinking: null, image_resolution: null } : draft.image_model !== undefined ? { image_model: draft.image_model ?? null, image_thinking: draft.image_thinking ?? null, image_resolution: draft.image_resolution ?? null } : {}), ...(draft.video_engine === 'MUSE' ? { material: 'realistic', image_engine: draft.image_engine ?? 'FLOW' } : {}), expected_updated_at: updatedAt }) }),
   uploadRefs: (id: string, files: File[]) => fetchAPI<ProductionInputBatch>(`/api/production/input-batches/${id}/ref-a`, { method: 'POST', body: uploadBody(files) }),
   uploadKol: (id: string, file: File) => fetchAPI<ProductionInputBatch>(`/api/production/input-batches/${id}/kol`, { method: 'PUT', body: uploadBody([file]) }),
   removeItem: (id: string, itemId: string) => fetchAPI<ProductionInputBatch>(`/api/production/input-batches/${id}/items/${itemId}`, { method: 'DELETE' }),
@@ -145,6 +155,7 @@ export const inputBatchAPI = {
   // a hydrated HYBRID draft keeps its mode marker or its vids fields drop out and the
   // comparison never clears. JSON PHASED also keeps its marker; COMMON stays marker-free.
   toDraft: (batch: ProductionInputBatch): AutoBatchDraft => ({ name: batch.name, flowkit_project_id: batch.flowkit_project_id, flow_target: batch.flow_target, orientation: batch.orientation, material: batch.material, image_prompt: batch.image_prompt, clip_prompts: batch.clip_prompts, kol_enabled: batch.kol_enabled, video_model_key: batch.video_model_key ?? null,
+    ...(batch.image_model ? { image_model: batch.image_model, image_thinking: batch.image_thinking ?? null, image_resolution: batch.image_resolution ?? null } : {}),
     ...(batch.review_mode === 'PHASED' && batch.video_prompt_mode === 'JSON' ? { review_mode: 'PHASED' as const, video_prompt_mode: 'JSON' as const } : {}),
     ...(batch.review_mode === 'HYBRID' && batch.video_engine === 'MUSE' ? { review_mode: 'HYBRID' as const, video_engine: 'MUSE' as const, image_engine: batch.image_engine ?? 'FLOW', muse_duration_sec: batch.muse_duration_sec ?? 8, ...(batch.video_prompt_mode === 'JSON' ? { video_prompt_mode: 'JSON' as const } : {}) } : {}),
     ...(batch.review_mode === 'HYBRID' && batch.video_engine !== 'MUSE' ? { review_mode: 'HYBRID' as const, video_engine: 'GOOGLE_VIDS' as const, vids_profile_id: batch.vids_profile_id ?? null, vids_model: batch.vids_model ?? 'OMNI_1080P', vids_aspect_ratio: vidsAspectRatio(batch.orientation), vids_duration_sec: batch.vids_duration_sec ?? 8 } : {}) }),
@@ -250,8 +261,25 @@ export const phasedAPI = {
     jobIds !== undefined ? { method: 'POST', body: JSON.stringify({ job_ids: jobIds }) } : { method: 'POST' }),
   review: (id: string) => fetchAPI<PhasedReview>(`${phasedPath(id)}/review`),
   select: (id: string, jobId: string, assetId: string) => fetchAPI<PhasedReview>(`${phasedPath(id)}/jobs/${jobId}/image/select`, { method: 'POST', body: JSON.stringify({ asset_id: assetId }) }),
-  regenerate: (id: string, jobId: string, expectedAssetId: string | null, imagePrompt?: string, acceptUnknown = false) => fetchAPI<PhasedReview>(`${phasedPath(id)}/jobs/${jobId}/image/regenerate`, {
-    method: 'POST', body: JSON.stringify({ expected_asset_id: expectedAssetId, ...(imagePrompt !== undefined ? { image_prompt: imagePrompt } : {}), ...(acceptUnknown ? { accept_unknown: true } : {}) }),
+  regenerate: (
+    id: string,
+    jobId: string,
+    expectedAssetId: string | null,
+    imagePrompt?: string,
+    acceptUnknown = false,
+    imageOptions?: { image_model?: string | null; image_thinking?: string | null; image_resolution?: string | null },
+  ) => fetchAPI<PhasedReview>(`${phasedPath(id)}/jobs/${jobId}/image/regenerate`, {
+    method: 'POST',
+    body: JSON.stringify({
+      expected_asset_id: expectedAssetId,
+      ...(imagePrompt !== undefined ? { image_prompt: imagePrompt } : {}),
+      ...(acceptUnknown ? { accept_unknown: true } : {}),
+      ...(imageOptions?.image_model ? {
+        image_model: imageOptions.image_model,
+        ...(imageOptions.image_thinking ? { image_thinking: imageOptions.image_thinking } : {}),
+        ...(imageOptions.image_resolution ? { image_resolution: imageOptions.image_resolution } : {}),
+      } : {}),
+    }),
   }),
   /** One ZIP download of the in-use image of the given products: the server
    * packs and names the files, so the browser shows one save dialog. GET-only;

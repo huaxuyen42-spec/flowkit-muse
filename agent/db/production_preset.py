@@ -11,6 +11,7 @@ from agent.db.production import _one, _rows
 from agent.materials import get_material
 
 CONFIG_FIELDS = ("orientation", "material", "image_prompt", "clip_prompts", "kol_enabled",
+                 "image_model", "image_thinking", "image_resolution",
                  "video_model_key", "vids_model", "vids_aspect_ratio", "vids_duration_sec")
 SAVE_FIELDS = ("name", "description", *CONFIG_FIELDS)
 
@@ -103,7 +104,8 @@ async def _full(db, preset_id):
 
 async def migrate(db):
     columns = {r[1] for r in await (await db.execute("PRAGMA table_info(production_preset)")).fetchall()}
-    for column in ("video_model_key", "vids_model", "vids_aspect_ratio", "vids_duration_sec"):
+    for column in ("image_model", "image_thinking", "image_resolution",
+                   "video_model_key", "vids_model", "vids_aspect_ratio", "vids_duration_sec"):
         if column not in columns:
             await db.execute(f"ALTER TABLE production_preset ADD COLUMN {column} {'INTEGER' if column == 'vids_duration_sec' else 'TEXT'}")
     for table in ("production_job", "production_input_batch"):
@@ -125,6 +127,18 @@ async def _validate(db, body, existing=None):
         raise PresetError("clip_count must match clip_prompts.")
     if not get_material(merged["material"]) and not await _one(db, "SELECT id FROM material WHERE id=?", (merged["material"],)):
         raise PresetError("Choose an available image material.")
+    if existing is not None and "image_model" in data and data["image_model"] != existing.get("image_model"):
+        if "image_thinking" not in data:
+            merged["image_thinking"] = None
+        if "image_resolution" not in data:
+            merged["image_resolution"] = None
+    from agent.services.flow_batch import normalize_flow_image_config
+    try:
+        m, th, res = normalize_flow_image_config(
+            merged.get("image_model"), merged.get("image_thinking"), merged.get("image_resolution"))
+    except ValueError as exc:
+        raise PresetError(str(exc)) from None
+    merged["image_model"], merged["image_thinking"], merged["image_resolution"] = m, th, res
     return merged
 
 
@@ -146,8 +160,11 @@ async def create(body, key):
                 (id,name,description,flowkit_project_id,flow_project_name_snapshot,orientation,material,image_prompt,clip_prompts,kol_enabled)
                 VALUES (?,?,?,?,?,?,?,?,?,0)""", (preset_id, values["name"], values.get("description"), "",
                 None, values["orientation"], values["material"], values["image_prompt"], _canonical(values["clip_prompts"])))
-            await db.execute("UPDATE production_preset SET video_model_key=?,vids_model=?,vids_aspect_ratio=?,vids_duration_sec=? WHERE id=?",
-                             (values.get("video_model_key"), values.get("vids_model"), values.get("vids_aspect_ratio"), values.get("vids_duration_sec"), preset_id))
+            await db.execute(
+                "UPDATE production_preset SET image_model=?,image_thinking=?,image_resolution=?,video_model_key=?,vids_model=?,vids_aspect_ratio=?,vids_duration_sec=? WHERE id=?",
+                (values.get("image_model"), values.get("image_thinking"), values.get("image_resolution"),
+                 values.get("video_model_key"), values.get("vids_model"), values.get("vids_aspect_ratio"),
+                 values.get("vids_duration_sec"), preset_id))
             await db.execute("INSERT INTO production_preset_receipt(operation,idempotency_key,request_fingerprint,result_id) VALUES('create',?,?,?)", (key,fingerprint,preset_id))
             result = await _full(db,preset_id); await db.commit(); return result, True
         except BaseException as exc:
@@ -178,6 +195,9 @@ async def update(preset_id, body):
             values=await _validate(db,body,current)
             if values.get("kol_enabled") and not current["kol_asset"]: raise PresetError("Upload a verified KOL before enabling KOL.")
             fields={k:v for k,v in body.model_dump(exclude_unset=True,mode="json").items() if k in SAVE_FIELDS}
+            if any(k in fields for k in ("image_model", "image_thinking", "image_resolution")):
+                fields.update(image_model=values.get("image_model"), image_thinking=values.get("image_thinking"),
+                              image_resolution=values.get("image_resolution"))
             fields.update(flowkit_project_id="", flow_project_name_snapshot=None)
             if "clip_prompts" in fields: fields["clip_prompts"]=_canonical(fields["clip_prompts"])
             if "kol_enabled" in fields: fields["kol_enabled"]=int(fields["kol_enabled"])
@@ -320,8 +340,11 @@ async def duplicate(preset_id, body, key):
             new_id=str(uuid4())
             await db.execute("""INSERT INTO production_preset(id,name,description,flowkit_project_id,flow_project_name_snapshot,orientation,material,image_prompt,clip_prompts,kol_enabled)
                 VALUES(?,?,?,?,?,?,?,?,?,?)""",(new_id,body.name,source["description"],"",None,source["orientation"],source["material"],source["image_prompt"],_canonical(source["clip_prompts"]),int(source["kol_enabled"])))
-            await db.execute("UPDATE production_preset SET video_model_key=?,vids_model=?,vids_aspect_ratio=?,vids_duration_sec=? WHERE id=?",
-                             (source.get("video_model_key"), source.get("vids_model"), source.get("vids_aspect_ratio"), source.get("vids_duration_sec"), new_id))
+            await db.execute(
+                "UPDATE production_preset SET image_model=?,image_thinking=?,image_resolution=?,video_model_key=?,vids_model=?,vids_aspect_ratio=?,vids_duration_sec=? WHERE id=?",
+                (source.get("image_model"), source.get("image_thinking"), source.get("image_resolution"),
+                 source.get("video_model_key"), source.get("vids_model"), source.get("vids_aspect_ratio"),
+                 source.get("vids_duration_sec"), new_id))
             asset=await _one(db,"SELECT * FROM production_preset_asset WHERE preset_id=? AND active=1",(preset_id,))
             if asset:
                 metadata=json.loads(asset["metadata"]); source_path=confined_preset(preset_id,asset["local_path"]); aid=str(uuid4()); target_path=preset_dir(new_id)/f"{aid}{metadata['extension']}"

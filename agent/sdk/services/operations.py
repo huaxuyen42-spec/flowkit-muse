@@ -503,7 +503,10 @@ class OperationService:
     # Scene image operations
     # ------------------------------------------------------------------
 
-    async def generate_scene_image(self, scene: dict, orientation: str) -> dict:
+    async def generate_scene_image(self, scene: dict, orientation: str, *,
+                                   image_model: str | None = None,
+                                   image_thinking: str | None = None,
+                                   image_resolution: str | None = None) -> dict:
         """Generate a scene image with reference imageInputs."""
         project = await crud.get_project(scene.get("_project_id", "0"))
         aspect = "IMAGE_ASPECT_RATIO_PORTRAIT" if orientation == "VERTICAL" else "IMAGE_ASPECT_RATIO_LANDSCAPE"
@@ -550,6 +553,8 @@ class OperationService:
         return await self._client.generate_images(
             prompt=prompt, project_id=pid, aspect_ratio=aspect,
             user_paygate_tier=tier, character_media_ids=char_media_ids,
+            image_model=image_model, image_thinking=image_thinking,
+            image_resolution=image_resolution,
         )
 
     async def edit_scene_image(self, scene: dict, orientation: str,

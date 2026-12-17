@@ -15,7 +15,8 @@ from agent.db.production_management import cleanup_pending
 
 STARTED = "Job đã bắt đầu sản xuất. Không thể sửa cấu hình của job này."
 RESTRICTED = "Ảnh sản phẩm, thứ tự ảnh và ảnh/cấu hình KOL được giữ nguyên sau khi tạo job nháp."
-CONFIG = ("flow_target", "flowkit_project_id", "orientation", "material", "image_prompt", "video_model_key", "video_prompt_mode")
+CONFIG = ("flow_target", "flowkit_project_id", "orientation", "material", "image_prompt",
+          "image_model", "image_thinking", "image_resolution", "video_model_key", "video_prompt_mode")
 
 
 async def _snapshot(db, batch_id):

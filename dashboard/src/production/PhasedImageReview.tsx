@@ -12,6 +12,7 @@ import { IncludeRefToggle } from './IncludeRefToggle'
 import { PromptJSONPanel } from './PromptJSONPanel'
 import { PhasedPauseButton, usePhasedPauseState } from './PhasedPauseControls'
 import { autoRetryLabel, autoRetryState } from './autoRetryHelpers'
+import { defaultFlowImageConfig, flowImageLabel, FlowImageModelFields, normalizeFlowImageSelection, type FlowImageConfig } from './FlowImageModelFields'
 import type { PhasedImageState, PhasedImageVersion, PhasedReview, PhasedReviewItem } from './types'
 import './phasedReview.css'
 
@@ -45,6 +46,7 @@ export function PhasedImageReview({ batchId, orientation, locked, refreshKey, ac
   const [zipping, setZipping] = useState(false)
   const [open, setOpen] = useState<{ jobId: string; assetId: string | null; regenerate: boolean } | null>(null)
   const [prompt, setPrompt] = useState(''), [broken, setBroken] = useState<Set<string>>(new Set())
+  const [regenImageCfg, setRegenImageCfg] = useState<FlowImageConfig>(defaultFlowImageConfig)
   const [retryMax, setRetryMax] = useState(5)
   const [uploadRows, setUploadRows] = useState<ManualImageRow[]>([])
   const [singleUpload, setSingleUpload] = useState(false)
@@ -109,9 +111,17 @@ export function PhasedImageReview({ batchId, orientation, locked, refreshKey, ac
   function toggleAll() {
     setSelected(allSelected ? new Set() : new Set(selectableIds))
   }
+  function seedRegenCfg(target: PhasedReviewItem, ver?: PhasedImageVersion | null): FlowImageConfig {
+    const model = ver?.image_model ?? target.image_model
+    if (model) return normalizeFlowImageSelection(model, ver?.image_thinking ?? target.image_thinking, ver?.image_resolution ?? target.image_resolution)
+    return defaultFlowImageConfig()
+  }
   function show(target: PhasedReviewItem, regenerate = false) {
-    setOpen({ jobId: target.job_id, assetId: shownVersion(target)?.asset_id || null, regenerate })
-    setPrompt(shownVersion(target)?.prompt || target.image_prompt); setError(''); setNotice('')
+    const shown = shownVersion(target)
+    setOpen({ jobId: target.job_id, assetId: shown?.asset_id || null, regenerate })
+    setPrompt(shown?.prompt || target.image_prompt)
+    setRegenImageCfg(seedRegenCfg(target, shown))
+    setError(''); setNotice('')
   }
   function step(delta: number) {
     if (!review || !item) return
@@ -202,7 +212,8 @@ export function PhasedImageReview({ batchId, orientation, locked, refreshKey, ac
     const acceptUnknown = !!item.regenerate_requires_confirmation
     if (acceptUnknown && !confirmUnknownImage()) return
     const changed = prompt.trim() && prompt.trim() !== item.image_prompt ? prompt.trim() : undefined
-    const ok = await mutate(() => phasedAPI.regenerate(batchId, item.job_id, item.current_asset_id, changed, acceptUnknown),
+    const flowImageOverride = review?.video_engine === 'GOOGLE_VIDS' ? undefined : regenImageCfg
+    const ok = await mutate(() => phasedAPI.regenerate(batchId, item.job_id, item.current_asset_id, changed, acceptUnknown, flowImageOverride),
       'Đã gửi tạo lại. Ảnh mới sẽ tự được dùng khi tạo xong.', { targetAware: true })
     if (ok) setOpen({ jobId: item.job_id, assetId: null, regenerate: false })
   }
@@ -377,7 +388,7 @@ export function PhasedImageReview({ batchId, orientation, locked, refreshKey, ac
         <div className="phased-name-row">
           <strong className="phased-name" title={`${entry.name} · ${entry.original_filename}`}>#{pad(entry.position)} · {entry.original_filename}</strong>
         </div>
-        <div className="phased-meta"><small>{shown ? `v${shown.version}/${entry.versions.length}${shown.image_engine === 'MUSE' ? ' · Muse' : shown.image_engine === 'MANUAL' ? ' · Tay' : ''}${entry.selection === 'MANUAL' ? ' · Đã chọn' : ''}` : '—'}</small>
+        <div className="phased-meta"><small>{shown ? `v${shown.version}/${entry.versions.length}${shown.image_engine === 'MUSE' ? ' · Muse' : shown.image_engine === 'MANUAL' ? ' · Tay' : flowImageLabel(shown.image_model, shown.image_thinking, shown.image_resolution) ? ` · ${flowImageLabel(shown.image_model, shown.image_thinking, shown.image_resolution)}` : ''}${entry.selection === 'MANUAL' ? ' · Đã chọn' : ''}` : '—'}</small>
           <div className="phased-card-actions">
             <div className="phased-card-action-row">
               <Button type="button" size="xs" variant="outline" disabled={imageDisabled || !entry.can_regenerate} title={entry.regenerate_block_reason || undefined} onClick={() => void quickRegenerate(entry)}>Tạo lại</Button>
@@ -389,6 +400,7 @@ export function PhasedImageReview({ batchId, orientation, locked, refreshKey, ac
         {entry.error && <small className="phased-error">{entry.error}</small>}
         {entry.ai_export_stale && <small role="status" className="phased-hint">Ảnh đã đổi — hãy xuất lại gói ảnh cho AI</small>}
         {shown?.aspect_warning && <small className="phased-hint">Ảnh lệch 9:16 · giữ nguyên ảnh.</small>}
+        {shown?.config_warning && <small role="status" className="phased-hint">{shown.config_warning}</small>}
         {entry.auto_count > 0 && <small role="status" className="phased-retry-state">{autoRetryLabel(entry.auto_count, retryMax, autoRetryState(entry.image_state === 'READY', entry.auto_count, retryMax))}</small>}
         {entry.clips_started && <small role="status">{clipLabel(entry)}</small>}
         {!entry.clips_started && hybrid && entry.selection === 'MANUAL' && <small role="status" className="phased-hint">Đã chốt ảnh · tạo clip ở tab Quản lý video.</small>}
@@ -409,16 +421,18 @@ export function PhasedImageReview({ batchId, orientation, locked, refreshKey, ac
             v{v.version} · {v.asset_id === item.selected_asset_id ? 'Đang dùng' : versionLabel[v.status]}</button>)}</div>}
           <div className="production-actions">
             {version && version.status === 'READY' && (version.asset_id !== item.selected_asset_id || needsApproval(item, hybrid)) && <Button type="button" disabled={disabled || generating(item) || item.clips_started} onClick={() => void chooseVersion(item, version)}>{version.asset_id === item.selected_asset_id ? 'Chốt ảnh này để tạo clip' : 'Dùng phiên bản này'}</Button>}
-            <Button type="button" variant="outline" disabled={imageDisabled || !item.can_regenerate} onClick={() => { const next = !open!.regenerate; if (next) setPrompt(version?.prompt || item.image_prompt); setOpen({ ...open!, regenerate: next }) }}>Sửa prompt &amp; tạo lại</Button>
+            <Button type="button" variant="outline" disabled={imageDisabled || !item.can_regenerate} onClick={() => { const next = !open!.regenerate; if (next) { setPrompt(version?.prompt || item.image_prompt); setRegenImageCfg(seedRegenCfg(item, version)) } setOpen({ ...open!, regenerate: next }) }}>Sửa prompt &amp; tạo lại</Button>
           </div>
         </div>
         {(version?.error || (!item.can_regenerate && item.regenerate_block_reason)) && <small className="phased-hint">{version?.error || item.regenerate_block_reason}</small>}
         {version?.aspect_warning && <small className="phased-hint">Ảnh lệch tỷ lệ khung — Muse vẫn dùng đúng ảnh này, không tự cắt.</small>}
-        {version?.prompt && <details className="phased-hint"><summary>Prompt của v{version.version}</summary><pre>{version.prompt}</pre></details>}
+        {version?.config_warning && <small role="status" className="phased-hint">{version.config_warning}</small>}
+        {version?.prompt && <details className="phased-hint"><summary>Prompt của v{version.version}{version.image_engine !== 'MUSE' && version.image_engine !== 'MANUAL' && flowImageLabel(version.image_model, version.image_thinking, version.image_resolution) ? ` · ${flowImageLabel(version.image_model, version.image_thinking, version.image_resolution)}` : ''}</summary><pre>{version.prompt}</pre></details>}
         {open?.regenerate && item.can_regenerate && <div className="phased-regenerate">
+          {review?.video_engine !== 'GOOGLE_VIDS' && <div className="production-grid"><FlowImageModelFields value={regenImageCfg} disabled={disabled} onChange={setRegenImageCfg} /></div>}
           <label>Prompt tạo ảnh (chỉ áp dụng cho ảnh này)<textarea rows={3} disabled={disabled} value={prompt} onChange={e => setPrompt(e.target.value)} /></label>
-          <div className="production-actions"><small>Chỉ tạo lại đúng ảnh này. Phiên bản cũ được giữ; ảnh mới tự được dùng khi tạo xong.</small>
-            <Button type="button" disabled={imageDisabled || !prompt.trim()} onClick={() => void regenerate()}>{busy ? 'Đang gửi…' : 'Tạo lại với prompt mới'}</Button></div>
+          <div className="production-actions"><small>Chỉ tạo lại đúng ảnh này (không ảnh hưởng cấu hình lô hay ảnh khác). Phiên bản cũ được giữ; ảnh mới tự được dùng khi tạo xong.</small>
+            <Button type="button" disabled={imageDisabled || !prompt.trim()} onClick={() => void regenerate()}>{busy ? 'Đang gửi…' : 'Tạo lại với cấu hình này'}</Button></div>
         </div>}
         {error && <p role="alert" className="production-error">{error}</p>}{notice && <p role="status" className="phased-hint">{notice}</p>}
         <div className="phased-nav"><Button type="button" variant="outline" disabled={item.job_id === review.items[0]?.job_id} onClick={() => step(-1)}>← Ảnh trước</Button><Button type="button" variant="outline" disabled={busy} onClick={() => setOpen(null)}>Đóng</Button><Button type="button" variant="outline" disabled={item.job_id === review.items[review.items.length - 1]?.job_id} onClick={() => step(1)}>Ảnh sau →</Button></div>

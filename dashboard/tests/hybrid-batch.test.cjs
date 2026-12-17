@@ -122,7 +122,13 @@ test('newBatchDraft: HYBRID carries Vids defaults; AUTO/PHASED drafts unchanged'
   assert.equal(hybrid.vids_duration_sec, 8)
   assert.equal(hybrid.vids_profile_id, null)
   assert.deepEqual(helpers.newBatchDraft('AUTO'), helpers.emptyDraft)
-  assert.deepEqual(helpers.newBatchDraft('PHASED'), { ...helpers.emptyDraft, review_mode: 'PHASED' })
+  assert.deepEqual(helpers.newBatchDraft('PHASED'), {
+    ...helpers.emptyDraft,
+    review_mode: 'PHASED',
+    image_model: 'NANO_BANANA_3',
+    image_thinking: 'MEDIUM',
+    image_resolution: '1K',
+  })
 })
 
 test('batch center recognizes HYBRID: label, href, clone href and cloned Vids config', () => {

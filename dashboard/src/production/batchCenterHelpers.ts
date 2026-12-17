@@ -55,9 +55,10 @@ export function cloneBatchDraft(source: ProductionInputBatch): AutoBatchDraft {
     orientation: source.orientation,
     material: source.material, image_prompt: source.image_prompt, clip_prompts: [...source.clip_prompts],
     kol_enabled: source.kol_enabled, video_model_key: source.video_model_key ?? null,
+    ...(source.image_model ? { image_model: source.image_model, image_thinking: source.image_thinking ?? null, image_resolution: source.image_resolution ?? null } : {}),
     ...(mode === 'PHASED' ? { review_mode: mode } : {}),
     ...((mode === 'PHASED' || (mode === 'HYBRID' && source.video_engine === 'MUSE')) && source.video_prompt_mode === 'JSON' ? { video_prompt_mode: 'JSON' as const } : {}),
-    ...(mode === 'HYBRID' && source.video_engine === 'MUSE' ? { review_mode: mode, video_engine: 'MUSE' as const, muse_duration_sec: source.muse_duration_sec ?? 8 } : {}),
+    ...(mode === 'HYBRID' && source.video_engine === 'MUSE' ? { review_mode: mode, video_engine: 'MUSE' as const, image_engine: source.image_engine ?? 'FLOW', muse_duration_sec: source.muse_duration_sec ?? 8 } : {}),
     ...(mode === 'HYBRID' && source.video_engine !== 'MUSE' ? { review_mode: mode, video_engine: 'GOOGLE_VIDS' as const, vids_profile_id: source.vids_profile_id ?? null, vids_model: source.vids_model ?? 'OMNI_1080P', vids_aspect_ratio: source.vids_aspect_ratio ?? '9:16', vids_duration_sec: source.vids_duration_sec ?? 8 } : {}) }
 }
 
