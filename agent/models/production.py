@@ -235,7 +235,7 @@ class MuseClipGenerate(ProductionInput):
 class MuseBatchAccounts(ProductionInput):
     # Empty = clear the selection (the dashboard saves on every tick).
     account_ids: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]] = Field(
-        max_length=50)
+        max_length=500)
 
 
 class MuseSchedulerLimits(ProductionInput):

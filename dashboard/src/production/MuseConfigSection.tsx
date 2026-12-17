@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { museAPI, quotaLabel, type MusePoolAccount } from './museApi'
+import { useEffect, useRef, useState } from 'react'
+import { createAccountSelectionSync, museAPI, quotaLabel, type MusePoolAccount, type MuseSchedulerState } from './museApi'
 import { MuseGatewayControl } from './MuseGatewayControl'
 import type { AutoBatchDraft, MuseDuration } from './types'
 
@@ -16,23 +16,35 @@ export function MuseConfigSection({ draft, disabled, onChange, imageBatchId, act
   const [poolError, setPoolError] = useState('')
   const [gatewayOn, setGatewayOn] = useState<boolean | null>(null)
   const [selected, setSelected] = useState<string[]>([])
+  const [draftSelected, setDraftSelected] = useState<string[] | null>(null)
   const [saving, setSaving] = useState(false)
   const [selectionError, setSelectionError] = useState('')
+  const syncRef = useRef<ReturnType<typeof createAccountSelectionSync<MuseSchedulerState>> | null>(null)
+  useEffect(() => {
+    if (!imageBatchId) { syncRef.current?.dispose(); syncRef.current = null; return }
+    const sync = createAccountSelectionSync<MuseSchedulerState>({
+      save: ids => museAPI.setAccounts(imageBatchId, ids),
+      onDraft: (ids, isSaving) => { setDraftSelected(ids); setSaving(isSaving) },
+      onSaved: value => setSelected(value.accounts.map(account => account.id)),
+      onError: () => setSelectionError('Không lưu được tài khoản của lô.'),
+    })
+    syncRef.current = sync
+    return () => { sync.dispose(); if (syncRef.current === sync) syncRef.current = null }
+  }, [imageBatchId])
   useEffect(() => {
     let alive = true
     if (imageBatchId && active) void museAPI.scheduler(imageBatchId).then(value => {
-      if (alive) setSelected(value.accounts.map(account => account.id))
+      if (alive && !syncRef.current?.isDirty()) setSelected(value.accounts.map(account => account.id))
     }).catch(() => { if (alive) setSelectionError('Không đọc được tài khoản đã chọn.') })
     return () => { alive = false }
   }, [imageBatchId, active])
-  async function changeAccount(id: string) {
-    if (!imageBatchId || saving) return
-    setSaving(true); setSelectionError('')
-    try {
-      const value = await museAPI.setAccounts(imageBatchId, selected.includes(id) ? selected.filter(x => x !== id) : [...selected, id])
-      setSelected(value.accounts.map(account => account.id))
-    } catch { setSelectionError('Không lưu được tài khoản của lô.') }
-    finally { setSaving(false) }
+  const effectiveSelected = draftSelected ?? selected
+  const selectedSet = new Set(effectiveSelected)
+  function changeAccount(id: string) {
+    if (!imageBatchId) return
+    setSelectionError('')
+    const next = selectedSet.has(id) ? effectiveSelected.filter(x => x !== id) : [...effectiveSelected, id]
+    syncRef.current?.schedule(next, { immediate: false })
   }
   const loadPool = () => museAPI.pool().then(value => { setPool(value); setPoolError('') })
     .catch(() => { setPool(null); setPoolError('muse-off') })
@@ -58,13 +70,13 @@ export function MuseConfigSection({ draft, disabled, onChange, imageBatchId, act
       {draft.image_engine === 'MUSE' ? ' Tạo job nháp rồi chọn tài khoản tại đây.' : ' Sau khi tạo job nháp, tài khoản dùng được sẽ được chọn sẵn ở tab Quản lý video.'}</p>
     <MuseGatewayControl onStarted={() => { setGatewayOn(true); void loadPool() }} />
     <div className="muse-pool" aria-live="polite">
-      <h3>Tài khoản Muse trong gateway {pool ? `· ${ready}/${pool.length} dùng được` : ''}</h3>
+      <h3>Tài khoản Muse trong gateway {pool ? `· ${ready}/${pool.length} dùng được` : ''}{saving ? ' · đang lưu…' : ''}</h3>
       {off && <p>Muse đang tắt — bấm "Khởi động Muse" để đọc danh sách tài khoản.</p>}
       {pool && !pool.length && !off && <p>Gateway chưa có tài khoản nào. Nhập cookie ở trang quản trị muse2api.</p>}
       {selectionError && <p role="alert">{selectionError}</p>}
       {pool && !!pool.length && <ul>{pool.map(account => <li key={account.id}>
-        {imageBatchId ? <label><input type="checkbox" checked={selected.includes(account.id)}
-          disabled={saving || account.enabled === false || account.ok === false || account.essential_ok === false} onChange={() => void changeAccount(account.id)} /> {account.label || account.id}</label>
+        {imageBatchId ? <label><input type="checkbox" checked={selectedSet.has(account.id)}
+          disabled={account.enabled === false || account.ok === false || account.essential_ok === false} onChange={() => changeAccount(account.id)} /> {account.label || account.id}</label>
           : <strong>{account.label || account.id}</strong>}
         <span>{account.enabled === false ? 'Đang tắt' : account.essential_ok === false ? 'Chưa đăng nhập' : account.ok === false ? 'Lỗi đăng nhập' : account.busy ? 'Đang chạy' : 'Sẵn sàng'}</span>
         <small>{quotaLabel(account.quota ?? null)}</small>

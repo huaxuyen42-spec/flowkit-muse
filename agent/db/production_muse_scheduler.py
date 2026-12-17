@@ -83,12 +83,17 @@ async def set_accounts(batch_id, account_ids, client=None):
         await _muse_batch(db, batch_id)
         await _ensure_setting(db, batch_id)
         await db.execute('DELETE FROM production_muse_batch_account WHERE batch_id=?', (batch_id,))
-        for position, account_id in enumerate(ids, start=1):
-            await db.execute('INSERT INTO production_muse_batch_account (batch_id,account_id,label,position) '
-                             'VALUES (?,?,?,?)', (batch_id, account_id, known[account_id].get('label'), position))
-            await db.execute('INSERT OR IGNORE INTO production_muse_account_state (account_id,label) VALUES (?,?)',
-                             (account_id, known[account_id].get('label')))
-    return await state(batch_id, client=client)
+        if ids:
+            await db.executemany(
+                'INSERT INTO production_muse_batch_account (batch_id,account_id,label,position) VALUES (?,?,?,?)',
+                [(batch_id, account_id, known[account_id].get('label'), position)
+                 for position, account_id in enumerate(ids, start=1)],
+            )
+            await db.executemany(
+                'INSERT OR IGNORE INTO production_muse_account_state (account_id,label) VALUES (?,?)',
+                [(account_id, known[account_id].get('label')) for account_id in ids],
+            )
+    return await state(batch_id, client=client, gateway=known if ids else None)
 
 
 async def set_limits(batch_id, *, max_workers=None, max_attempts=None, retry_enabled=None,
@@ -354,7 +359,7 @@ def _classify_clips(snap, now):
 
 
 def _account_view(snap, gateway, now):
-    from datetime import timezone
+    from datetime import datetime, timezone
     view = []
     for row in snap['accounts']:
         account_id = row['account_id']
@@ -423,23 +428,33 @@ def _avg_seconds(durations):
     return mean(values) if values else rules.DEFAULT_CLIP_SECONDS
 
 
+DEFAULT_MAX_WORKERS = 50
+
+
+def _worker_cap(setting):
+    return setting['max_workers'] or DEFAULT_MAX_WORKERS
+
+
 def _slots(setting, accounts):
     usable = sum(a['usable'] for a in accounts)
-    cap = setting['max_workers'] or usable
+    cap = _worker_cap(setting)
     return max(0, min(usable, cap))
 
 
-async def state(batch_id, client=None):
+async def state(batch_id, client=None, *, gateway=None):
     """Read-only scheduler view for the dashboard."""
     async with schema._db_lock:
         db = await schema.get_db()
         from agent.db.production_muse_pipeline import _muse_batch
         batch = await _muse_batch(db, batch_id)
         snap = await _snapshot(db, batch_id)
-    try:
-        gateway, gateway_ok = await _gateway_accounts(client), True
-    except MuseTaskError:
-        gateway, gateway_ok = {}, False
+    if gateway is not None:
+        gateway_ok = True
+    else:
+        try:
+            gateway, gateway_ok = await _gateway_accounts(client), True
+        except MuseTaskError:
+            gateway, gateway_ok = {}, False
     now = rules.utcnow()
     accounts = _account_view(snap, gateway, now)
     waiting, counts = _classify_clips(snap, now)
@@ -510,8 +525,8 @@ async def tick(batch_id, client=None):
         except MuseTaskError:
             return dict(submitted=[], skipped='gateway_unavailable')
         accounts = _account_view(snap, gateway, now)
-        cap = setting['max_workers'] or len(accounts)
-        free_slots = min(cap - open_batch, sum(a['usable'] and not a['occupied'] for a in accounts))
+        cap = _worker_cap(setting)
+        free_slots = max(0, min(cap - open_batch, sum(a['usable'] and not a['occupied'] for a in accounts)))
         submitted = []
         for (job_id, clip_id), account_id in rules.choose(waiting, accounts, free_slots):
             async with transaction() as db:

@@ -108,13 +108,116 @@ export const museAPI = {
 
 /** Accounts the gateway can run now: enabled and logged in. */
 export function usableAccountIds(pool: MusePoolAccount[]) {
-  return pool.filter(account => account.enabled !== false && account.ok !== false).map(account => account.id)
+  return pool
+    .filter(account => account.enabled !== false && account.ok !== false && account.essential_ok !== false)
+    .map(account => account.id)
 }
 
 /** "Chọn tất cả" toggles between every usable account and none. */
 export function toggleAllAccounts(selected: string[], pool: MusePoolAccount[]) {
   const usable = usableAccountIds(pool)
-  return usable.length && usable.every(id => selected.includes(id)) ? [] : usable
+  const picked = new Set(selected)
+  return usable.length && usable.every(id => picked.has(id)) ? [] : usable
+}
+
+export interface AccountSelectionSyncOptions<T> {
+  save: (ids: string[]) => Promise<T>
+  onDraft: (ids: string[] | null, saving: boolean) => void
+  onSaved: (result: T, done?: string) => void
+  onError: (cause: unknown) => void
+  debounceMs?: number
+}
+
+export interface AccountFlushResult<T> {
+  ok: boolean
+  state?: T
+  error?: unknown
+}
+
+/** Optimistic, serialized account-selection saver:
+ * - Every tick updates UI immediately without blocking further ticks.
+ * - Rapid ticks coalesce into one PUT after `debounceMs`.
+ * - Select-all / clear-all send one immediate PUT.
+ * - Newer clicks made while a PUT is in flight are flushed once it finishes
+ *   and never overwritten by stale polling responses.
+ * - `flush()` awaits all pending/debounced saves before actions like Start. */
+export function createAccountSelectionSync<T>(opts: AccountSelectionSyncOptions<T>) {
+  const debounceMs = opts.debounceMs ?? 200
+  let rev = 0
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let latest: { ids: string[]; rev: number; done?: string } | null = null
+  let activeLoop: Promise<AccountFlushResult<T>> | null = null
+
+  function clearTimer() {
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+  }
+
+  function startLoop(): Promise<AccountFlushResult<T>> {
+    clearTimer()
+    if (activeLoop) return activeLoop
+    const loop = (async (): Promise<AccountFlushResult<T>> => {
+      let lastOutcome: AccountFlushResult<T> = { ok: true }
+      while (latest) {
+        const next = latest
+        latest = null
+        try {
+          const result = await opts.save(next.ids)
+          lastOutcome = { ok: true, state: result }
+          if (!latest && next.rev === rev) {
+            opts.onSaved(result, next.done)
+            opts.onDraft(null, false)
+          }
+        } catch (cause) {
+          lastOutcome = { ok: false, error: cause }
+          if (!latest && next.rev === rev) {
+            opts.onDraft(null, false)
+            opts.onError(cause)
+          }
+        }
+      }
+      return lastOutcome
+    })().finally(() => {
+      if (activeLoop === loop) activeLoop = null
+    })
+    activeLoop = loop
+    return loop
+  }
+
+  async function flush(): Promise<AccountFlushResult<T>> {
+    clearTimer()
+    let outcome: AccountFlushResult<T> = { ok: true }
+    while (activeLoop || latest) {
+      outcome = await (activeLoop ?? startLoop())
+    }
+    return outcome
+  }
+
+  return {
+    schedule(ids: string[], { immediate = false, done }: { immediate?: boolean; done?: string } = {}) {
+      const clean = Array.from(new Set(ids))
+      rev += 1
+      latest = { ids: clean, rev, done }
+      opts.onDraft(clean, true)
+      clearTimer()
+      if (immediate) {
+        void startLoop()
+      } else {
+        timer = setTimeout(() => { timer = null; void startLoop() }, debounceMs)
+      }
+    },
+    flush,
+    isDirty() {
+      return activeLoop !== null || timer !== null || latest !== null
+    },
+    dispose() {
+      clearTimer()
+      latest = null
+      rev += 1
+    },
+  }
 }
 
 /** Auto-select may run only after the account pool really loaded: with the

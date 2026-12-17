@@ -6,7 +6,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../compon
 import { ClipPreview } from './ClipPreview'
 import { clipRatio, previewReady } from './clipPreviewController'
 import { chosenClipVersion, hybridFinalCount, hybridFinalHint } from './PhasedVideoReview'
-import { autoSelectAccounts, etaLabel, museAPI, museTaskLabel, quotaLabel, shouldAutoSelect, toggleAllAccounts, usableAccountIds, type MusePoolAccount, type MuseSchedulerState, type MuseTask } from './museApi'
+import { autoSelectAccounts, createAccountSelectionSync, etaLabel, museAPI, museTaskLabel, quotaLabel, shouldAutoSelect, toggleAllAccounts, usableAccountIds, type MusePoolAccount, type MuseSchedulerState, type MuseTask } from './museApi'
 import { MuseGatewayControl } from './MuseGatewayControl'
 import './clipPreview.css'
 import './phasedReview.css'
@@ -35,6 +35,7 @@ export function MuseVideoReview({ batchId, orientation, active, onFinalizing }: 
   const [poolLoaded, setPoolLoaded] = useState(false)
   const [poolOff, setPoolOff] = useState(false)
   const [workers, setWorkers] = useState('')
+  const [draftAccounts, setDraftAccounts] = useState<string[] | null>(null)
   const [savingAccounts, setSavingAccounts] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<ReactNode>(''), [notice, setNotice] = useState('')
@@ -47,26 +48,44 @@ export function MuseVideoReview({ batchId, orientation, active, onFinalizing }: 
   const [retryCount, setRetryCount] = useState('3'), [retryGap, setRetryGap] = useState('30')
   const retrySeeded = useRef(false)
   const pending = useRef(false)
+  const stateEpoch = useRef(0)
+  const accountSync = useRef<ReturnType<typeof createAccountSelectionSync<MuseSchedulerState>> | null>(null)
+  useEffect(() => {
+    const sync = createAccountSelectionSync<MuseSchedulerState>({
+      save: ids => museAPI.setAccounts(batchId, ids),
+      onDraft: (ids, saving) => { setDraftAccounts(ids); setSavingAccounts(saving) },
+      onSaved: (next, done) => { stateEpoch.current += 1; setState(next); if (done) setNotice(done) },
+      onError: cause => setError(message(cause, 'Chưa lưu được tài khoản cho lô. Kiểm tra gateway Muse rồi thử lại.')),
+    })
+    accountSync.current = sync
+    return () => { sync.dispose(); if (accountSync.current === sync) accountSync.current = null }
+  }, [batchId])
   const base = `/api/production/input-batches/${batchId}/phased`
 
   const load = useCallback(async () => {
+    const epoch = stateEpoch.current
     const [value, scheduler] = await Promise.all([
       fetchAPI<Review>(`${base}/videos`), museAPI.scheduler(batchId).catch(() => null)])
-    setReview(value); if (scheduler) setState(scheduler)
+    setReview(value)
+    if (scheduler && epoch === stateEpoch.current && !accountSync.current?.isDirty()) setState(scheduler)
   }, [base, batchId])
   useEffect(() => {
     let alive = true
-    const tick = () => { if (alive && !pending.current) void load().catch(() => alive && setError('Chưa đọc được trạng thái clip. Không tự gửi lại generation.')) }
+    const tick = () => {
+      if (alive && !pending.current) {
+        void load().catch(() => alive && setError('Chưa đọc được trạng thái clip. Không tự gửi lại generation.'))
+        void loadPool(() => alive)
+      }
+    }
     tick()
-    void loadPool(() => alive)
     const timer = window.setInterval(tick, active ? 5000 : 20000)
     return () => { alive = false; window.clearInterval(timer) }
   }, [load, active])
   /** Only a pool that really loaded counts: a stopped gateway must never mark
    * the batch as auto-selected, or the accounts would never be picked later. */
   function loadPool(alive: () => boolean = () => true) {
-    return museAPI.pool().then(value => { if (alive()) { setPool(value); setPoolOff(false); setPoolLoaded(true) } })
-      .catch(() => { if (alive()) { setPool([]); setPoolOff(true); setPoolLoaded(false) } })
+    return museAPI.pool().then(value => { if (alive()) { setPool(value); setPoolOff(false); setPoolLoaded(true) }; return value })
+      .catch(() => { if (alive()) { setPool([]); setPoolOff(true); setPoolLoaded(false) }; return null })
   }
   const workersSeeded = useRef(false)
   useEffect(() => {
@@ -82,6 +101,7 @@ export function MuseVideoReview({ batchId, orientation, active, onFinalizing }: 
   const autoKey = `flowkit.production.muse.autoSelected.${batchId}`
   useEffect(() => {
     if (!shouldAutoSelect(poolLoaded, pending.current)) return
+    if (accountSync.current?.isDirty()) return
     if (state?.image_engine === 'MUSE') return // Tab 1 owns the initial shared selection.
     let done = false
     try { done = localStorage.getItem(autoKey) === '1' } catch { /* blocked storage: auto-select may repeat */ }
@@ -98,37 +118,58 @@ export function MuseVideoReview({ batchId, orientation, active, onFinalizing }: 
     catch (cause) { setError(message(cause, `Chưa xác nhận được thao tác "${label}". Kiểm tra trạng thái; không tự gửi lại.`)) }
     finally { pending.current = false; setBusy(false) }
   }
-  const saved = state?.accounts.map(a => a.id) ?? []
+  const saved = draftAccounts ?? (state?.accounts.map(a => a.id) ?? [])
+  const savedSet = new Set(saved)
+  const viewById = new Map(state?.accounts.map(a => [a.id, a]) ?? [])
   const waiting = state?.counts.waiting ?? 0
   const retryDelayed = state?.counts.retry_delayed ?? 0
   const queued = waiting + retryDelayed
   const retryEnabled = !!state?.retry_enabled
   const finalTotal = hybridFinalCount(review.groups, review.eligible_count || 0)
   const usable = usableAccountIds(pool)
-  const allPicked = usable.length > 0 && usable.every(id => saved.includes(id))
+  const allPicked = usable.length > 0 && usable.every(id => savedSet.has(id))
 
-  /** Every tick is saved at once: the scheduler, quota estimate and ETA read
-   * the stored selection, so there is no separate save step. */
-  async function saveAccounts(ids: string[], done?: string) {
-    if (pending.current) return
-    pending.current = true; setSavingAccounts(true); setError(''); setNotice('')
-    try { setState(await museAPI.setAccounts(batchId, ids)); if (done) setNotice(done) }
-    catch (cause) { setError(message(cause, 'Chưa lưu được tài khoản cho lô. Kiểm tra gateway Muse rồi thử lại.')) }
-    finally { pending.current = false; setSavingAccounts(false) }
+  /** Every tick updates UI immediately and saves via serialized debounced/bulk PUT:
+   * rapid clicks coalesce into one request, while select-all sends one immediate PUT. */
+  function saveAccounts(ids: string[], done?: string, immediate = true) {
+    if (pending.current || state?.running) return
+    stateEpoch.current += 1
+    setError(''); setNotice('')
+    accountSync.current?.schedule(ids, { immediate, done })
   }
   function toggle(id: string) {
-    void saveAccounts(saved.includes(id) ? saved.filter(value => value !== id) : [...saved, id])
+    const next = savedSet.has(id) ? saved.filter(value => value !== id) : [...saved, id]
+    void saveAccounts(next, undefined, false)
   }
-  function start() {
-    const warn = state?.warnings.length ? `\n\nLưu ý: ${state.warnings.join(' ')}` : ''
-    if (!window.confirm(`Chạy lô trên ${state?.slots ?? 0} tài khoản Muse?\n${queued} clip đang chờ sẽ được tạo; mỗi video tiêu hao quota Muse.${warn}`)) return
+  async function toggleAll() {
+    if (pending.current || state?.running) return
+    const latestPool = (await loadPool()) ?? pool
+    const next = toggleAllAccounts(saved, latestPool)
+    void saveAccounts(next, next.length ? `Đã chọn ${next.length} tài khoản dùng được.` : 'Đã bỏ chọn toàn bộ tài khoản.', true)
+  }
+  async function start() {
+    if (pending.current) return
+    let current = state
+    if (accountSync.current?.isDirty()) {
+      const flushed = await accountSync.current.flush()
+      if (!flushed.ok) return
+      if (flushed.state) current = flushed.state
+    }
+    if (!current?.accounts.length) {
+      setError('Chọn ít nhất 1 tài khoản Muse cho lô trước khi chạy.')
+      return
+    }
+    const usableCount = current.accounts.filter(a => a.usable).length
+    const capNote = usableCount > (current.slots ?? 0) ? ` (tối đa ${current.slots ?? 0} đồng thời trên ${usableCount} tài khoản khả dụng)` : ''
+    const warn = current.warnings.length ? `\n\nLưu ý: ${current.warnings.join(' ')}` : ''
+    if (!window.confirm(`Chạy lô trên ${usableCount || current.slots || 0} tài khoản Muse${capNote}?\n${queued} clip đang chờ sẽ được tạo; mỗi video tiêu hao quota Muse.${warn}`)) return
     void run('Chạy lô', () => museAPI.start(batchId), 'Đã bật điều phối. Mỗi tài khoản rảnh nhận clip tiếp theo; trang tự cập nhật.')
   }
   function saveWorkers() {
     const value = workers.trim() === '' ? 0 : Math.max(0, Math.min(50, Math.trunc(Number(workers) || 0)))
     if ((state?.max_workers ?? 0) === value) return
     void run('Lưu giới hạn', () => museAPI.setLimits(batchId, { max_workers: value }),
-      value ? `Tối đa ${value} video chạy cùng lúc.` : 'Không giới hạn thêm: mỗi tài khoản dùng được chạy 1 video.')
+      value ? `Tối đa ${value} video chạy cùng lúc.` : 'Không giới hạn thêm: mỗi tài khoản dùng được chạy 1 video (tối đa 50 task đồng thời/lô).')
   }
   function saveRetry() {
     const count = Number(retryCount), gap = Number(retryGap)
@@ -173,7 +214,12 @@ export function MuseVideoReview({ batchId, orientation, active, onFinalizing }: 
         <strong>{state?.running ? 'Đang điều phối' : state?.finished_at ? 'Đã chạy xong' : 'Chưa chạy'}</strong>
         <span>{state ? `${state.open} đang tạo · ${state.counts.waiting} chờ · ${state.counts.done} xong` : 'Đang đọc…'}</span>
         {!!retryDelayed && <span>{retryDelayed} clip chờ đến lượt retry</span>}
-        {state && <span>{state.slots} tài khoản dùng được · {state.slots ? etaLabel(state.eta_seconds) : 'Chọn tài khoản để ước tính'}</span>}
+        {state && <span>{(() => {
+          const usableSelected = state.accounts.filter(a => a.usable).length
+          return usableSelected > state.slots
+            ? `${usableSelected} tài khoản khả dụng (tối đa ${state.slots} đồng thời)`
+            : `${state.slots} tài khoản dùng được`
+        })()} · {state.slots ? etaLabel(state.eta_seconds) : 'Chọn tài khoản để ước tính'}</span>}
         {state?.estimated_capacity !== null && state?.estimated_capacity !== undefined && <span>Quota ước tính còn ~{state.estimated_capacity} video</span>}
         <div className="production-actions">
           {state?.running
@@ -203,21 +249,21 @@ export function MuseVideoReview({ batchId, orientation, active, onFinalizing }: 
         <small className="phased-hint">Riêng cho lô Muse này. Lượt tạo đầu không tính vào số lượt retry.</small>
       </div>}
 
-      <fieldset className="muse-accounts" disabled={busy || savingAccounts || !!state?.running}>
+      <fieldset className="muse-accounts" disabled={busy || !!state?.running}>
         <div className="muse-accounts-head">
-          <legend>Tài khoản dùng cho lô · {saved.length}/{pool.length}{state?.running ? ' (tạm dừng để đổi)' : ''}</legend>
+          <legend>Tài khoản dùng cho lô · {saved.length}/{pool.length}{savingAccounts ? ' · đang lưu…' : ''}{state?.running ? ' (tạm dừng để đổi)' : ''}</legend>
           <Button size="xs" variant="outline" type="button" disabled={!usable.length}
-            onClick={() => void saveAccounts(toggleAllAccounts(saved, pool))}>{allPicked ? 'Bỏ chọn tất cả' : `Chọn tất cả (${usable.length})`}</Button>
+            onClick={() => void toggleAll()}>{allPicked ? 'Bỏ chọn tất cả' : `Chọn tất cả (${usable.length})`}</Button>
         </div>
         {poolOff && <div className="muse-gateway-off"><p>Muse đang tắt — bấm "Khởi động Muse".</p>
           <MuseGatewayControl canStop={false} onStarted={() => void loadPool()} /></div>}
         {!pool.length && !poolOff && <p>Chưa đọc được tài khoản từ gateway Muse.</p>}
         <ul>{pool.map(account => {
-          const view = state?.accounts.find(a => a.id === account.id)
+          const view = viewById.get(account.id)
           return <li key={account.id} className={view && !view.usable ? 'muse-account-off' : undefined}>
-            <label className="production-check"><input type="checkbox" checked={saved.includes(account.id)} onChange={() => toggle(account.id)} />
+            <label className="production-check"><input type="checkbox" checked={savedSet.has(account.id)} onChange={() => toggle(account.id)} />
               <strong>{account.label || account.id}</strong></label>
-            <small>{view ? (view.usable ? (view.occupied ? 'Đang tạo video' : 'Rảnh') : view.reason) : account.ok === false ? 'Lỗi đăng nhập' : 'Chưa chọn'}</small>
+            <small>{view ? (view.usable ? (view.occupied ? 'Đang tạo video' : 'Rảnh') : view.reason) : account.enabled === false ? 'Đang tắt trong gateway' : account.ok === false || account.essential_ok === false ? 'Lỗi đăng nhập' : 'Chưa chọn'}</small>
             <small>{quotaLabel(view?.quota ?? account.quota ?? null)}{view?.capacity != null ? ` · ~${view.capacity} video` : ''}</small>
             {view && !view.usable && view.cooldown_until && <small>{view.block_code === 'WEEKLY_VIDEO_LIMIT'
               ? `${view.limit_reset_known ? 'Mở lại lúc' : 'Kiểm tra lại sau'} ${new Date(view.cooldown_until).toLocaleString('vi-VN')}`
@@ -231,7 +277,7 @@ export function MuseVideoReview({ batchId, orientation, active, onFinalizing }: 
         <label className="muse-workers">Tối đa video cùng lúc
           <input type="number" min={0} max={50} placeholder="Tất cả" value={workers} disabled={busy} onChange={e => setWorkers(e.target.value)}
             onBlur={saveWorkers} onKeyDown={e => { if (e.key === 'Enter') saveWorkers() }} /></label>
-        <small>Để trống = mỗi tài khoản 1 video cùng lúc. Nhập số nhỏ hơn để giảm tải máy hoặc tiêu quota chậm lại.</small>
+        <small>Để trống = mỗi tài khoản 1 video cùng lúc (tối đa 50 task đồng thời/lô). Nhập số nhỏ hơn để giảm tải máy hoặc tiêu quota chậm lại.</small>
       </details>
     </div>
 
